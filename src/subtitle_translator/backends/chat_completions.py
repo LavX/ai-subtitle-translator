@@ -3,6 +3,7 @@
 import json
 import logging
 import math
+import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -20,6 +21,17 @@ from subtitle_translator.core.provider import (
 )
 
 logger = logging.getLogger(__name__)
+
+_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+
+
+def _extract_translation_entry(item: dict[str, Any]) -> dict[str, str] | None:
+    """Normalize a single parsed translation item, converting HTML break tags to newlines."""
+    index = str(item.get("index", item.get("idx", item.get("position", ""))))
+    text = item.get("content", item.get("text", item.get("translation", "")))
+    if not index or text is None:
+        return None
+    return {"index": index, "content": _BR_TAG_RE.sub("\n", str(text))}
 
 
 def _strip_trailing_commas(text: str) -> str:
@@ -367,8 +379,6 @@ class ChatCompletionsProvider(TranslationProvider):
             # backslash pair is consumed first and its second half is never read as the
             # start of another escape: the pair is kept, a broken Unicode escape is
             # dropped, and the backslash of an invalid escape is dropped.
-            import re
-
             def _sanitize_escape(match):
                 return match.group(0) if match.group(0) == "\\\\" else ""
 
@@ -447,12 +457,9 @@ class ChatCompletionsProvider(TranslationProvider):
                     logger.warning(f"Skipping non-dict item in translations: {item}")
                     continue
 
-                # Handle various key names
-                index = str(item.get("index", item.get("idx", item.get("position", ""))))
-                text = item.get("content", item.get("text", item.get("translation", "")))
-
-                if index and text is not None:
-                    translations.append({"index": index, "content": str(text)})
+                entry = _extract_translation_entry(item)
+                if entry is not None:
+                    translations.append(entry)
 
             return translations, repair_note or (
                 "reply required JSON escape repair" if content != original_content else None
@@ -460,8 +467,6 @@ class ChatCompletionsProvider(TranslationProvider):
 
         except json.JSONDecodeError as e:
             # Try to extract JSON from markdown code blocks
-            import re
-
             json_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", content)
             if json_match:
                 translations, note = self._parse_translations_with_note(json_match.group(1))
@@ -521,9 +526,8 @@ class ChatCompletionsProvider(TranslationProvider):
                 break
             if not isinstance(item, dict):
                 break
-            index = str(item.get("index", item.get("idx", item.get("position", ""))))
-            text = item.get("content", item.get("text", item.get("translation", "")))
-            if index and text is not None:
-                found.append({"index": index, "content": str(text)})
+            entry = _extract_translation_entry(item)
+            if entry is not None:
+                found.append(entry)
             position = end
         return found

@@ -1460,3 +1460,27 @@ class TestParseTranslations:
         raw = '{"index":"0","content":"Szia","index":"1","content":"Vilag"}'
         result = provider._parse_translations(raw)
         assert len(result) == 2
+
+    def test_normalizes_html_br_tags_to_newlines(self):
+        provider = OpenRouterProvider(settings=_make_settings())
+        content = json.dumps(
+            {
+                "translations": [
+                    {"index": "0", "content": "Line one<br>Line two"},
+                    {"index": "1", "content": "One<br/>Two<br />Three<BR>Four"},
+                    {"index": "2", "content": "<i>Italic<br>line</i>"},
+                ]
+            }
+        )
+        result = provider._parse_translations(content)
+        assert result == [
+            {"index": "0", "content": "Line one\nLine two"},
+            {"index": "1", "content": "One\nTwo\nThree\nFour"},
+            {"index": "2", "content": "<i>Italic\nline</i>"},
+        ]
+
+    def test_salvaged_truncated_json_normalizes_br_tags(self):
+        provider = OpenRouterProvider(settings=_make_settings())
+        raw = '[{"index":"0","content":"First<br />Second"},{"index":"1","content":"cut'
+        result = provider._parse_translations(raw)
+        assert result == [{"index": "0", "content": "First\nSecond"}]

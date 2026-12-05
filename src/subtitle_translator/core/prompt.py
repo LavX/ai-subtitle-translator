@@ -85,7 +85,7 @@ STEP 2: 100% TRANSLATION REQUIREMENT
 
 STEP 3: PRESERVATION REQUIREMENTS
 - Keep ALL HTML tags exactly: <i>, <b>, <u>, <s>, <font color="#FFFFFF">, <font color="#FF0000">
-- Keep ALL line breaks (\n) in the same positions
+- Keep ALL line breaks (\n) in the same positions; never emit <br> or other HTML break tags
 - Keep ALL punctuation exactly as positioned
 - Keep ALL capitalization (capital letters start sentences)
 - Keep ALL numbers, dates, times
