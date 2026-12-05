@@ -263,7 +263,7 @@ def test_open_uses_the_connection_budget_and_adaptive_batches():
 
 def test_the_builtin_back_ends_are_discovered_from_the_installed_package():
     registry = BackendRegistry.discover(BackendScope.builtin())
-    assert registry.types() == ["gemini", "openai_compatible", "openrouter"]
+    assert registry.types() == ["anthropic", "gemini", "openai_compatible", "openrouter"]
     assert all(entry.builtin for entry in registry.entries())
     assert OPENROUTER_DEFAULT_MODEL
 

@@ -22,6 +22,7 @@ from tests.plugin.test_translate import request  # noqa: E402
 def test_builtin_plugin_describes_the_builtin_scope():
     facts = BuiltinTranslatorPlugin().describe()
     assert [t["type"] for t in facts["backend_types"]] == [
+        "anthropic",
         "gemini",
         "openai_compatible",
         "openrouter",

@@ -5,6 +5,7 @@ import logging
 import math
 import re
 from datetime import UTC, datetime
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -86,6 +87,29 @@ def _retry_after_seconds(value: str | None) -> float | None:
 def retry_after_of(response: httpx.Response) -> float | None:
     """The wait a reply names in its Retry-After header, as the shared parser reads it."""
     return _retry_after_seconds(response.headers.get("retry-after"))
+
+
+def priced_cost(
+    price_input: float,
+    price_output: float,
+    prompt: int | None,
+    completion: int | None,
+    total: int | None,
+) -> float | None:
+    """Price token usage in Decimal before sending the amount to a host that rounds up."""
+    if (
+        isinstance(prompt, int)
+        and not isinstance(prompt, bool)
+        and isinstance(completion, int)
+        and not isinstance(completion, bool)
+    ):
+        prompt_cost = prompt * Decimal(str(price_input))
+        completion_cost = completion * Decimal(str(price_output))
+        return float((prompt_cost + completion_cost) / 1_000_000)
+    if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+        rate = Decimal(str(max(price_input, price_output)))
+        return float(total * rate / 1_000_000)
+    return None
 
 
 class ChatCompletionsProvider(TranslationProvider):

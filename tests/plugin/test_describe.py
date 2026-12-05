@@ -36,6 +36,11 @@ def test_describe_never_carries_settings():
         assert word not in text
 
 
-def test_the_real_builtin_scope_serves_the_three_built_in_back_ends():
+def test_the_real_builtin_scope_serves_the_built_in_back_ends():
     facts = TranslatorContract(PluginScope.builtin()).describe()
-    assert [t["type"] for t in facts["backend_types"]] == ["gemini", "openai_compatible", "openrouter"]
+    assert [t["type"] for t in facts["backend_types"]] == [
+        "anthropic",
+        "gemini",
+        "openai_compatible",
+        "openrouter",
+    ]

@@ -20,17 +20,22 @@ def test_block_covers_every_served_type_and_marks_secrets():
     assert gemini["api_keys"]["secret"] is True and gemini["api_keys"]["type"] == "key_list"
     assert gemini["batch_size"]["default"] == 300
     assert {f["key"] for f in block["engine"]} == {"request_timeout", "max_retries"}
-    assert block["endpoints"] == ["generativelanguage.googleapis.com", "openrouter.ai"]
+    assert block["endpoints"] == [
+        "api.anthropic.com",
+        "generativelanguage.googleapis.com",
+        "openrouter.ai",
+    ]
 
 
 def test_every_fixed_host_the_builtins_contact_is_declared():
     from urllib.parse import urlparse
 
+    from subtitle_translator.backends.anthropic import ANTHROPIC_BASE_URL
     from subtitle_translator.backends.gemini import GEMINI_BASE_URL
     from subtitle_translator.core.settings import CoreSettings
 
     declared = set(settings_block(TranslatorContract(PluginScope.builtin()))["endpoints"])
-    for url in (GEMINI_BASE_URL, CoreSettings().openrouter_api_base):
+    for url in (ANTHROPIC_BASE_URL, GEMINI_BASE_URL, CoreSettings().openrouter_api_base):
         assert urlparse(url).hostname in declared, url
 
 
@@ -58,7 +63,7 @@ def test_the_checked_in_copy_matches_the_code():
 
 def test_the_price_fields_carry_the_names_the_host_uses():
     block = settings_block(TranslatorContract(PluginScope.builtin()))
-    for type_id in ("gemini", "openai_compatible"):
+    for type_id in ("anthropic", "gemini", "openai_compatible"):
         keys = {f["key"] for f in block["backend_types"][type_id]["connection"]}
         assert {"price_input_per_million", "price_output_per_million"} <= keys
         assert not keys & {"price_input", "price_output"}

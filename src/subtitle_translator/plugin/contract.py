@@ -47,7 +47,12 @@ SETTINGS_VERSION = 1
 HEARTBEAT_SECONDS = 10.0
 # How many engine-settings snapshots a worker keeps state for.
 MAX_ENGINES = 8
-SECRET_FIELDS_V1 = {"openrouter": {"api_key"}, "gemini": {"api_keys"}, "openai_compatible": {"api_key"}}
+SECRET_FIELDS_V1 = {
+    "anthropic": {"api_key"},
+    "openrouter": {"api_key"},
+    "gemini": {"api_keys"},
+    "openai_compatible": {"api_key"},
+}
 
 
 class ContractError(Exception):

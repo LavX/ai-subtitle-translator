@@ -53,6 +53,7 @@ _OPENROUTER_ONLY = (
     "service_tier",
 )
 _PINNED_BACKEND_TAKES = {
+    "anthropic": frozenset({"model", "temperature", "parallel_batches"}),
     "gemini": frozenset({"model", "temperature"}),
     "openai_compatible": frozenset({"model", "temperature", "parallel_batches"}),
 }
