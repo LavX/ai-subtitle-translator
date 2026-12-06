@@ -32,7 +32,7 @@ jobs:
       - name: The wheel installs and imports without the server extra
         run: |
           python -m venv /tmp/core && /tmp/core/bin/pip install --quiet dist/*.whl
-          /tmp/core/bin/python -c "import subtitle_translator.core.engine, subtitle_translator.backends.gemini, subtitle_translator.backends.openai_compatible, subtitle_translator.backends.openrouter_backend"
+          /tmp/core/bin/python -c "import subtitle_translator.core.engine, subtitle_translator.backends.anthropic, subtitle_translator.backends.gemini, subtitle_translator.backends.openai_compatible, subtitle_translator.backends.openrouter_backend"
           if /tmp/core/bin/python -c "import fastapi" 2>/dev/null; then exit 1; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

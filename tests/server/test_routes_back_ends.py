@@ -83,3 +83,30 @@ def test_a_request_with_its_own_key_needs_no_server_back_end(server, path, body)
     client = server({}, backend_order="openrouter")
     response = client.post(path, json={**body, "config": {"apiKey": "sk-or-request"}})
     assert response.status_code == 200, response.text
+
+
+def test_server_connections_builds_anthropic_from_env():
+    from subtitle_translator.core.backends import BackendRegistry, BackendScope
+    from subtitle_translator.server.config import Settings
+    from subtitle_translator.server.connections import build_connections
+
+    registry = BackendRegistry.discover(BackendScope.builtin())
+    settings = Settings(backend_order="anthropic")
+    conns = build_connections(
+        settings,
+        registry,
+        {
+            "ANTHROPIC_API_KEY": "sk-ant-env",
+            "ANTHROPIC_MODEL": "claude-sonnet-4-5",
+            "ANTHROPIC_PRICE_INPUT": "3.0",
+            "ANTHROPIC_PRICE_OUTPUT": "15.0",
+        },
+    )
+    assert len(conns) == 1
+    c = conns[0]
+    assert c.backend_type == "anthropic"
+    assert c.enabled is True
+    assert c.settings["model"] == "claude-sonnet-4-5"
+    assert c.settings["price_input_per_million"] == 3.0
+    assert c.settings["price_output_per_million"] == 15.0
+    assert c.secrets["api_key"] == "sk-ant-env"

@@ -1,3 +1,3 @@
 """AI Subtitle Translator: LLM subtitle translation with pluggable back ends."""
 
-__version__ = "2.2.0rc2"
+__version__ = "2.2.0"

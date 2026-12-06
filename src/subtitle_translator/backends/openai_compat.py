@@ -5,12 +5,11 @@ are both built on it; neither one's request details reach the other."""
 import logging
 import time
 from collections.abc import Callable, Sequence
-from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Optional
 
 import httpx
 
-from subtitle_translator.backends.chat_completions import ChatCompletionsProvider
+from subtitle_translator.backends.chat_completions import ChatCompletionsProvider, priced_cost
 from subtitle_translator.backends.keyring import KeyRing, KeyState
 from subtitle_translator.core.errors import (
     AuthenticationError,
@@ -172,20 +171,7 @@ class OpenAICompatProvider(ChatCompletionsProvider):
     def _priced_cost(
         self, prompt: int | None, completion: int | None, total: int | None
     ) -> float | None:
-        """Price the call in decimal before sending the amount to a host that rounds up."""
-        if (
-            isinstance(prompt, int)
-            and not isinstance(prompt, bool)
-            and isinstance(completion, int)
-            and not isinstance(completion, bool)
-        ):
-            prompt_cost = prompt * Decimal(str(self.price_input))
-            completion_cost = completion * Decimal(str(self.price_output))
-            return float((prompt_cost + completion_cost) / 1_000_000)
-        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
-            rate = Decimal(str(max(self.price_input, self.price_output)))
-            return float(total * rate / 1_000_000)
-        return None
+        return priced_cost(self.price_input, self.price_output, prompt, completion, total)
 
     def _attach_usage(self, error: TranslationProviderError, response: httpx.Response) -> None:
         """Put the usage a reply reports on the error made from it, priced like any other."""
