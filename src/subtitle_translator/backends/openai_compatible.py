@@ -316,8 +316,13 @@ class OpenAICompatibleServerProvider(OpenAICompatProvider):
         extra: dict[str, Any] = {}
         if self.preset.response_format is not None:
             extra["response_format"] = dict(self.preset.response_format)
-        if self.max_output_tokens:
-            extra[self.preset.output_limit] = self.max_output_tokens
+        cap = getattr(config, "_max_output_tokens_cap", None) if config is not None else None
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+            limit = min(self.max_output_tokens, cap) if self.max_output_tokens > 0 else cap
+        else:
+            limit = self.max_output_tokens
+        if limit:
+            extra[self.preset.output_limit] = limit
         return extra
 
     def _payload(self, batch, model, temperature, config) -> dict[str, Any]:

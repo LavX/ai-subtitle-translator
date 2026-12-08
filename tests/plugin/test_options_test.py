@@ -502,3 +502,95 @@ async def test_test_disables_default_enabled_optional_reasoning_under_probe_budg
     assert res["ok"] is True
     assert seen_bodies[0]["reasoning"] == {"effort": "none"}
     assert seen_bodies[0]["max_tokens"] <= 512
+
+
+@pytest.mark.asyncio
+async def test_test_caps_openrouter_probe_when_connection_max_tokens_is_zero():
+    from subtitle_translator.backends.openrouter import OpenRouterProvider
+    from subtitle_translator.backends.openrouter_backend import OpenRouterBackendType
+
+    seen_bodies = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        source = json.loads(body["messages"][-1]["content"])
+        content = json.dumps(
+            {"translations": [{"index": line["index"], "content": "Rendben."} for line in source]}
+        )
+        return httpx.Response(
+            200,
+            json={
+                "id": "gen-3",
+                "model": "z-ai/glm-5.3-flash",
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 15, "total_tokens": 115, "cost": 0.00001},
+            },
+        )
+
+    def factory(settings):
+        provider = OpenRouterProvider(settings)
+        provider._model_params_fetched = True
+        provider._model_params_cache["z-ai/glm-5.3-flash"] = ["temperature", "max_tokens", "response_format"]
+        provider._model_max_output_cache["z-ai/glm-5.3-flash"] = 131072
+        provider._model_price_cache["z-ai/glm-5.3-flash"] = (0.0000001, 0.0000002)
+        provider._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://openrouter.ai/api/v1"
+        )
+        return provider
+
+    cfg = {
+        "settings": {},
+        "connection": {
+            "id": "c1",
+            "type": "openrouter",
+            "enabled": True,
+            "settings": {"model": "z-ai/glm-5.3-flash", "max_tokens": 0},
+        },
+        "limits": {"input_tokens": 4096, "output_tokens": 512},
+    }
+    res = await contract_with(OpenRouterBackendType(provider_factory=factory)).test(
+        cfg, {"api_key": "sk-or-test"}, sink=Holds(), budget=0.01
+    )
+    assert res["ok"] is True
+    assert seen_bodies[0]["max_tokens"] <= 512
+
+
+@pytest.mark.asyncio
+async def test_test_caps_anthropic_probe_below_min_setting_without_invalid_config():
+    from subtitle_translator.backends.anthropic import AnthropicBackendType
+
+    seen_bodies = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        content = json.dumps({"translations": [{"index": "0", "content": "Hola"}]})
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_probe",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-5-5",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": content}],
+                "usage": {"input_tokens": 40, "output_tokens": 12},
+            },
+        )
+
+    cfg = {
+        "settings": {},
+        "connection": {
+            "id": "ant",
+            "type": "anthropic",
+            "enabled": True,
+            "settings": {"model": "claude-haiku-5-5", "max_tokens": 8192},
+        },
+        "limits": {"input_tokens": 4096, "output_tokens": 128},
+    }
+    res = await contract_with(AnthropicBackendType(transport=httpx.MockTransport(handler))).test(
+        cfg, {"api_key": "sk-ant-test"}
+    )
+    assert res["ok"] is True
+    assert seen_bodies[0]["max_tokens"] == 128

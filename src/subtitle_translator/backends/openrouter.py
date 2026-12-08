@@ -1008,11 +1008,13 @@ class OpenRouterProvider(ChatCompletionsProvider):
         # A non-positive budget means "no opinion", the behaviour this setting
         # had for as long as nothing read it.
         budget = _positive_int(self.settings.openrouter_max_tokens)
+        has_hard_cap = isinstance(hard_cap, int) and not isinstance(hard_cap, bool) and hard_cap > 0
         if budget is None:
-            return None
+            if not has_hard_cap:
+                return None
+            budget = hard_cap
 
         total, reserved = self._grow_for_reasoning(budget, model_id, reasoning_params, thinking)
-        has_hard_cap = isinstance(hard_cap, int) and not isinstance(hard_cap, bool) and hard_cap > 0
         if has_hard_cap:
             total = min(total, hard_cap)
 

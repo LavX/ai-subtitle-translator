@@ -197,9 +197,15 @@ class AnthropicProvider(ChatCompletionsProvider):
             else self.settings.openrouter_temperature
         )
         clamped_temp = max(0.0, min(1.0, float(raw_temp)))
+        cap = getattr(config, "_max_output_tokens_cap", None) if config is not None else None
+        max_tokens = (
+            min(self.max_output_tokens, cap)
+            if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
+            else self.max_output_tokens
+        )
         payload: dict[str, Any] = {
             "model": model_id,
-            "max_tokens": self.max_output_tokens,
+            "max_tokens": max_tokens,
             "system": system,
             "messages": [
                 {"role": "user", "content": self.format_input_for_translation(batch.lines)}
@@ -217,7 +223,8 @@ class AnthropicProvider(ChatCompletionsProvider):
             if isinstance(msg, dict)
         )
         input_cost = (system_bytes + msg_bytes + 16) * self.price_input / 1_000_000
-        output_cost = self.max_output_tokens * self.price_output / 1_000_000
+        output_tokens = int(payload.get("max_tokens") or self.max_output_tokens)
+        output_cost = output_tokens * self.price_output / 1_000_000
         return input_cost + output_cost
 
     def _priced_cost(

@@ -291,17 +291,14 @@ class TranslatorContract:
         )
         if isinstance(output_limit, int) and not isinstance(output_limit, bool) and output_limit > 0:
             base = base.model_copy(
-                update={"openrouter_max_tokens": min(base.openrouter_max_tokens, output_limit)}
+                update={
+                    "openrouter_max_tokens": (
+                        min(base.openrouter_max_tokens, output_limit)
+                        if base.openrouter_max_tokens > 0
+                        else output_limit
+                    )
+                }
             )
-            if connection.backend_type in ("anthropic", "openai_compatible"):
-                patched = dict(connection.settings)
-                cur_max = patched.get("max_tokens")
-                patched["max_tokens"] = (
-                    min(cur_max, output_limit)
-                    if type(cur_max) is int and cur_max > 0
-                    else output_limit
-                )
-                connection = replace(connection, settings=patched)
         context = context or BackendContext()
         if backend.uses_sign_in:
             status = await backend.sign_in_status(connection, context)
