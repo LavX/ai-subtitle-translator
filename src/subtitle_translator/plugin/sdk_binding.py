@@ -16,6 +16,8 @@ not depend on it at run time.
 
 import asyncio
 import logging
+import time
+from collections.abc import Callable
 from typing import ClassVar
 
 from bazarr_plugin_sdk import ERROR_CODES, PluginContext, PluginError
@@ -29,16 +31,72 @@ from subtitle_translator.plugin.scope import PluginScope
 
 logger = logging.getLogger(__name__)
 
+# Must exceed bazarr_plugin_sdk.context.PROGRESS_MIN_INTERVAL (0.1s) so trailing-edge
+# progress updates are never dropped by the SDK's leading-edge throttle.
+PROGRESS_FLUSH_INTERVAL = 0.12
+
 
 class _SdkSink:
-    def __init__(self, ctx: PluginContext) -> None:
+    def __init__(
+        self,
+        ctx: PluginContext,
+        *,
+        min_interval: float = PROGRESS_FLUSH_INTERVAL,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._ctx = ctx
+        self._min_interval = min_interval
+        self._clock = clock
+        self._last_sent: float | None = None
+        self._pending: tuple[int, int, str] | None = None
+        self._timer: asyncio.TimerHandle | None = None
+
+    def _cancel_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _flush_pending(self) -> None:
+        self._cancel_timer()
+        pending = self._pending
+        self._pending = None
+        if pending is None or self._ctx.cancelled.is_set():
+            return
+        self._last_sent = self._clock()
+        self._ctx.progress(*pending)
 
     def progress(self, done: int, total: int, message: str) -> None:
-        self._ctx.progress(done, total, message)
+        now = self._clock()
+        if (
+            done >= total
+            or self._last_sent is None
+            or (now - self._last_sent) >= self._min_interval
+        ):
+            self._cancel_timer()
+            self._pending = None
+            self._last_sent = now
+            self._ctx.progress(done, total, message)
+            return
+        self._pending = (done, total, message)
+        if self._timer is None:
+            delay = max(0.001, self._min_interval - (now - self._last_sent))
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._timer = loop.call_later(delay, self._flush_pending)
 
     def heartbeat(self) -> None:
+        if self._pending is not None and (
+            self._last_sent is None or (self._clock() - self._last_sent) >= self._min_interval
+        ):
+            self._flush_pending()
+            return
         self._ctx.heartbeat()
+
+    def close(self) -> None:
+        self._cancel_timer()
+        self._pending = None
 
     async def reserve(self, amount: float, model: str) -> str | None:
         try:
@@ -142,10 +200,11 @@ class _Plugin(TranslatorPlugin):
             raise _sdk_error(error) from None
 
     async def translate(self, request: dict, ctx: PluginContext) -> dict:
+        sink = _SdkSink(ctx)
         try:
             return await self._contract.translate(
                 request,
-                _SdkSink(ctx),
+                sink,
                 heartbeat_interval=ctx.heartbeat_interval,
                 context=_context(ctx),
                 cancelled=ctx.cancelled,
@@ -153,6 +212,7 @@ class _Plugin(TranslatorPlugin):
         except ContractError as error:
             raise _sdk_error(error) from None
         finally:
+            sink.close()
             # The SDK runs every call on its own event loop, and an HTTP client belongs to the
             # loop that first used it, so no client outlives its call. The back ends stay.
             try:

@@ -55,8 +55,24 @@ def test_each_preset_fills_its_address_and_the_address_stays_editable():
     fills = {c.value: c.fills["base_url"] for c in preset.choices}
     assert fills == {
         "openai": "https://api.openai.com/v1",
+        "deepseek": "https://api.deepseek.com",
+        "groq": "https://api.groq.com/openai/v1",
+        "mistral": "https://api.mistral.ai/v1",
+        "xai": "https://api.x.ai/v1",
+        "together": "https://api.together.ai/v1",
+        "fireworks": "https://api.fireworks.ai/inference/v1",
+        "cerebras": "https://api.cerebras.ai/v1",
+        "moonshot": "https://api.moonshot.ai/v1",
+        "alibaba": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "zai": "https://api.z.ai/api/paas/v4",
+        "deepinfra": "https://api.deepinfra.com/v1/openai",
+        "sambanova": "https://api.sambanova.ai/v1",
+        "nvidia": "https://integrate.api.nvidia.com/v1",
+        "huggingface": "https://router.huggingface.co/v1",
         "lmstudio": "http://localhost:1234/v1",
         "ollama": "http://localhost:11434/v1",
+        "llamacpp": "http://localhost:8080/v1",
+        "vllm": "http://localhost:8000/v1",
         "custom": "",
     }
     filled = backend.validate({"preset": "lmstudio", "model": "m"}, {})
@@ -75,7 +91,7 @@ def test_each_preset_fills_its_address_and_the_address_stays_editable():
         ({"base_url": "http://user:secret@host/v1", "model": "m"}, "base_url"),
         ({"base_url": "http://host:port/v1", "model": "m"}, "base_url"),
         ({"base_url": "http://host/v1"}, "model"),
-        ({"preset": "vllm", "base_url": "http://host/v1", "model": "m"}, "preset"),
+        ({"preset": "nonexistent", "base_url": "http://host/v1", "model": "m"}, "preset"),
         ({"base_url": "http://host/v1", "model": "m", "parallel_batches": 0}, "parallel_batches"),
         ({"base_url": "http://host/v1", "model": "m", "price_input_per_million": -1}, "price_input_per_million"),
     ],
@@ -221,8 +237,41 @@ async def test_options_list_the_loaded_models_or_nothing_for_free_text():
     assert await OpenAICompatibleBackendType().options("model", {"preset": "custom"}, {}, BackendContext()) == []
 
 
-def test_the_presets_are_the_four_the_design_names():
-    assert list(PRESETS) == ["openai", "lmstudio", "ollama", "custom"]
+def test_all_preconfigured_presets_and_their_defaults():
+    expected_order = [
+        "openai",
+        "deepseek",
+        "groq",
+        "mistral",
+        "xai",
+        "together",
+        "fireworks",
+        "cerebras",
+        "moonshot",
+        "alibaba",
+        "zai",
+        "deepinfra",
+        "sambanova",
+        "nvidia",
+        "huggingface",
+        "lmstudio",
+        "ollama",
+        "llamacpp",
+        "vllm",
+        "custom",
+    ]
+    assert list(PRESETS) == expected_order
+    for pid, preset in PRESETS.items():
+        if pid in ("openai", "groq", "xai", "cerebras"):
+            assert preset.output_limit == "max_completion_tokens"
+        else:
+            assert preset.output_limit == "max_tokens"
+        if pid in ("lmstudio", "ollama", "llamacpp", "vllm", "custom"):
+            assert preset.parallel_batches == 1
+            assert preset.models_dev_id is None
+        else:
+            assert preset.parallel_batches == 4
+            assert preset.models_dev_id is not None
 
 
 @pytest.mark.asyncio
@@ -405,3 +454,203 @@ async def test_a_403_rate_limit_carries_the_retry_after_the_reply_names():
     with pytest.raises(RateLimitError) as caught:
         await backend.provider.translate_batch(BATCH, config_override=backend.config)
     assert caught.value.retry_after == pytest.approx(3600, abs=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preset_id", ["openai", "groq", "xai", "cerebras"])
+async def test_max_completion_tokens_presets_send_max_completion_tokens(preset_id):
+    seen, handler = recorder()
+    backend = opened(
+        handler,
+        preset=preset_id,
+        model="test-model",
+        secrets={"api_key": "k"},
+        price_input_per_million=1.0,
+        price_output_per_million=2.0,
+    )
+    await backend.provider.translate_batch(BATCH, config_override=backend.config)
+    body = json.loads(seen[0].content)
+    assert body["max_completion_tokens"] == 8000
+    assert "max_tokens" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "preset_id",
+    [
+        "deepseek",
+        "mistral",
+        "together",
+        "fireworks",
+        "moonshot",
+        "alibaba",
+        "zai",
+        "deepinfra",
+        "sambanova",
+        "nvidia",
+        "huggingface",
+        "lmstudio",
+        "ollama",
+        "llamacpp",
+        "vllm",
+    ],
+)
+async def test_max_tokens_presets_send_max_tokens(preset_id):
+    seen, handler = recorder()
+    backend = opened(handler, preset=preset_id, model="test-model", secrets={"api_key": "k"})
+    await backend.provider.translate_batch(BATCH, config_override=backend.config)
+    body = json.loads(seen[0].content)
+    assert body["max_tokens"] == 8000
+    assert "max_completion_tokens" not in body
+
+
+@pytest.mark.asyncio
+async def test_cloud_preset_relaxes_temperature_on_400_without_double_holding_budget():
+    def answer(request):
+        if "temperature" in json.loads(request.content):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "invalid temperature: only 1 is allowed for this model",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        return httpx.Response(200, json=OK)
+
+    kwargs = {
+        "preset": "moonshot",
+        "model": "kimi-k3",
+        "secrets": {"api_key": "k"},
+        "price_input_per_million": 1.0,
+        "price_output_per_million": 2.0,
+    }
+    meter = UsageMeter(budget=await _one_call_budget(kwargs))
+    seen, handler = recorder(answer)
+    backend = opened(handler, **kwargs)
+    processor = BatchProcessor(backend.provider, backend.settings, meter=meter)
+    result = await processor.process_all_batches(BATCH.lines, "en", "hu", batch_size=10, model="kimi-k3")
+    assert result.success and len(seen) == 2
+    assert meter.reserved == pytest.approx(0.0) and meter.cost == pytest.approx(0.000028)
+
+    # A second call on the same provider remembers the temperature refusal for that model.
+    await backend.provider.translate_batch(BATCH, config_override=backend.config)
+    assert "temperature" not in json.loads(seen[-1].content)
+
+
+@pytest.mark.asyncio
+async def test_cloud_preset_options_without_key_uses_models_dev_with_prices():
+    catalog = {
+        "deepseek": {
+            "models": {
+                "deepseek-chat": {
+                    "name": "DeepSeek Chat",
+                    "release_date": "2026-05-01",
+                    "cost": {"input": 0.66, "output": 1.98},
+                    "limit": {"context": 128000},
+                },
+                "deepseek-reasoner": {
+                    "name": "DeepSeek Reasoner",
+                    "release_date": "2026-04-01",
+                    "cost": {"input": 0.66, "output": 1.98},
+                    "limit": {"context": 128000},
+                },
+                "text-embedding-3": {
+                    "name": "Embedder",
+                    "type": "embedding",
+                },
+            }
+        }
+    }
+    seen_urls = []
+
+    def handler(request):
+        seen_urls.append(str(request.url))
+        assert str(request.url) == "https://models.dev/api.json"
+        return httpx.Response(200, json=catalog)
+
+    backend = OpenAICompatibleBackendType(transport=httpx.MockTransport(handler))
+    choices = await backend.options("model", {"preset": "deepseek"}, {}, BackendContext())
+    assert seen_urls == ["https://models.dev/api.json"]
+    assert [(c.value, c.label, c.prompt_price, c.completion_price, c.context_length) for c in choices] == [
+        ("deepseek-chat", "DeepSeek Chat (deepseek-chat)", 0.66, 1.98, 128000),
+        ("deepseek-reasoner", "DeepSeek Reasoner (deepseek-reasoner)", 0.66, 1.98, 128000),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cloud_preset_options_with_key_enriches_live_models_and_falls_back_on_error():
+    catalog = {
+        "groq": {
+            "models": {
+                "llama-3.3-70b-versatile": {
+                    "name": "Llama 3.3 70B Versatile",
+                    "release_date": "2025-01-01",
+                    "cost": {"input": 0.59, "output": 0.79},
+                    "limit": {"context": 131072},
+                },
+            }
+        }
+    }
+
+    def ok_handler(request):
+        if str(request.url) == "https://models.dev/api.json":
+            return httpx.Response(200, json=catalog)
+        if str(request.url) == "https://api.groq.com/openai/v1/models":
+            assert request.headers["authorization"] == "Bearer gsk-test"
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "llama-3.3-70b-versatile"},
+                        {"id": "whisper-large-v3"},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    backend = OpenAICompatibleBackendType(transport=httpx.MockTransport(ok_handler))
+    choices = await backend.options(
+        "model", {"preset": "groq"}, {"api_key": "gsk-test"}, BackendContext()
+    )
+    assert len(choices) == 1
+    assert choices[0].value == "llama-3.3-70b-versatile"
+    assert choices[0].label == "Llama 3.3 70B Versatile (llama-3.3-70b-versatile)"
+    assert choices[0].prompt_price == 0.59
+    assert choices[0].completion_price == 0.79
+    assert choices[0].context_length == 131072
+
+    def live_fail_handler(request):
+        if str(request.url) == "https://models.dev/api.json":
+            return httpx.Response(200, json=catalog)
+        return httpx.Response(500)
+
+    fallback = await OpenAICompatibleBackendType(
+        transport=httpx.MockTransport(live_fail_handler)
+    ).options("model", {"preset": "groq"}, {"api_key": "gsk-test"}, BackendContext())
+    assert [c.value for c in fallback] == ["llama-3.3-70b-versatile"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preset_id", "expected_url"),
+    [
+        ("lmstudio", "http://localhost:1234/v1/models"),
+        ("ollama", "http://localhost:11434/v1/models"),
+        ("llamacpp", "http://localhost:8080/v1/models"),
+        ("vllm", "http://localhost:8000/v1/models"),
+    ],
+)
+async def test_local_presets_query_models_directly_without_models_dev(preset_id, expected_url):
+    seen_urls = []
+
+    def handler(request):
+        seen_urls.append(str(request.url))
+        assert str(request.url) == expected_url
+        return httpx.Response(200, json={"data": [{"id": "local-model"}]})
+
+    backend = OpenAICompatibleBackendType(transport=httpx.MockTransport(handler))
+    choices = await backend.options("model", {"preset": preset_id}, {}, BackendContext())
+    assert seen_urls == [expected_url]
+    assert [c.value for c in choices] == ["local-model"]
