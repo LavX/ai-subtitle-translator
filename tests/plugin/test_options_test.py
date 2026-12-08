@@ -198,3 +198,307 @@ async def test_a_translation_sends_the_first_key_of_a_json_text_key_list():
     job["secrets"] = {"api_keys": '["first-key","second-key"]'}
     result = await contract.translate(job, Sink())
     assert result["status"] == "complete" and seen == ["Bearer first-key"]
+
+
+@pytest.mark.asyncio
+async def test_test_caps_openrouter_budget_and_disables_reasoning_for_probe():
+    from subtitle_translator.core.backends import (
+        BackendContext,
+        BackendType,
+        FieldType,
+        OpenedBackend,
+        SettingField,
+        Validation,
+    )
+    from subtitle_translator.core.models import (
+        ReasoningConfig,
+        TranslationConfig,
+    )
+    from subtitle_translator.core.provider import TranslationBatch, TranslationResult
+
+    seen: dict[str, object] = {}
+
+    class SpyProvider:
+        provider_name = "spy"
+        prices_requests = True
+
+        async def translate_batch(self, batch: TranslationBatch, config_override: TranslationConfig | None = None):
+            assert config_override is not None
+            seen["openrouter_max_tokens"] = seen["base"].openrouter_max_tokens
+            seen["reasoning"] = config_override.reasoning
+            seen["use_thinking_variant"] = config_override.use_thinking_variant
+            return TranslationResult(
+                translations=[{"index": "0", "content": "Hola"}],
+                model_used="z-ai/glm-5.3-flash",
+                total_tokens=12,
+                cost=0.0001,
+            )
+
+        async def close(self):
+            return None
+
+    class SpyBackend(BackendType):
+        type_id = "openrouter"
+        display_name = "OpenRouter"
+
+        def fields(self):
+            return [SettingField("model", FieldType.TEXT, "Model")]
+
+        def validate(self, settings, secrets):
+            return Validation(patch=dict(settings))
+
+        def open(self, connection, base, context: BackendContext):
+            seen["base"] = base
+            return OpenedBackend(
+                SpyProvider(),
+                base,
+                TranslationConfig(
+                    model="z-ai/glm-5.3-flash",
+                    reasoning=ReasoningConfig(effort="low"),
+                    useThinkingVariant=True,
+                ),
+                "z-ai/glm-5.3-flash",
+            )
+
+    cfg = {
+        "settings": {},
+        "connection": {"id": "c1", "type": "openrouter", "enabled": True, "settings": {"model": "z-ai/glm-5.3-flash"}},
+        "limits": {"input_tokens": 4096, "output_tokens": 512},
+    }
+    res = await contract_with(SpyBackend()).test(cfg, {}, sink=Holds(), budget=0.01)
+    assert res["ok"] is True
+    assert seen["openrouter_max_tokens"] == 512
+    assert seen["reasoning"] is None
+    assert seen["use_thinking_variant"] is False
+
+
+@pytest.mark.asyncio
+async def test_test_caps_smartfast_and_minimizes_mandatory_reasoning_under_probe_budget():
+    from subtitle_translator.backends.openrouter import OpenRouterProvider
+    from subtitle_translator.backends.openrouter_backend import OpenRouterBackendType
+
+    seen_bodies = []
+
+    def handler(request):
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "z-ai/glm-5.3-flash",
+                            "pricing": {"prompt": "0.0000000356", "completion": "0.0000000815"},
+                            "top_provider": {"max_completion_tokens": 131072},
+                            "reasoning": {
+                                "mandatory": True,
+                                "default_enabled": True,
+                                "supported_efforts": ["max", "high", "low"],
+                                "default_effort": "max",
+                            },
+                            "supported_parameters": [
+                                "temperature",
+                                "max_tokens",
+                                "reasoning",
+                                "response_format",
+                            ],
+                        }
+                    ]
+                },
+            )
+        if request.method == "GET" and request.url.path.endswith("/endpoints"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "endpoints": [
+                            {
+                                "tag": "cheap/fp4",
+                                "provider_name": "Cheap",
+                                "status": 0,
+                                "pricing": {"prompt": "0.0000000356", "completion": "0.0000000815", "request": "0"},
+                                "latency_last_30m": {"p50": 100},
+                                "throughput_last_30m": {"p50": 100},
+                                "context_length": 131072,
+                                "max_completion_tokens": 131072,
+                                "supported_parameters": ["temperature", "max_tokens", "reasoning", "response_format"],
+                            },
+                            {
+                                "tag": "pricey/fp8",
+                                "provider_name": "Pricey",
+                                "status": 0,
+                                "pricing": {"prompt": "0.00000005", "completion": "0.00000020", "request": "0"},
+                                "latency_last_30m": {"p50": 50},
+                                "throughput_last_30m": {"p50": 300},
+                                "context_length": 131072,
+                                "max_completion_tokens": 131072,
+                                "supported_parameters": ["temperature", "max_tokens", "reasoning", "response_format"],
+                            },
+                        ]
+                    }
+                },
+            )
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        source = json.loads(body["messages"][-1]["content"])
+        content = json.dumps(
+            {"translations": [{"index": line["index"], "content": "Rendben."} for line in source]}
+        )
+        return httpx.Response(
+            200,
+            json={
+                "id": "gen-1",
+                "model": "z-ai/glm-5.3-flash",
+                "choices": [{"message": {"content": content}}],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 20,
+                    "total_tokens": 140,
+                    "cost": 0.000006,
+                },
+            },
+        )
+
+    def factory(settings):
+        provider = OpenRouterProvider(settings)
+        provider._model_params_fetched = True
+        provider._model_params_cache["z-ai/glm-5.3-flash"] = [
+            "temperature",
+            "max_tokens",
+            "reasoning",
+            "response_format",
+        ]
+        provider._model_reasoning_cache["z-ai/glm-5.3-flash"] = {
+            "mandatory": True,
+            "default_enabled": True,
+            "supported_efforts": ["max", "high", "low"],
+            "default_effort": "max",
+        }
+        provider._model_max_output_cache["z-ai/glm-5.3-flash"] = 131072
+        provider._model_price_cache["z-ai/glm-5.3-flash"] = (0.0000000356, 0.0000000815)
+        provider._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://openrouter.ai/api/v1"
+        )
+        return provider
+
+    sink = Holds()
+    cfg = {
+        "settings": {},
+        "connection": {
+            "id": "c1",
+            "type": "openrouter",
+            "enabled": True,
+            "settings": {
+                "model": "z-ai/glm-5.3-flash",
+                "routing": "smartfast",
+                "reasoning": "high",
+            },
+        },
+        "limits": {"input_tokens": 4096, "output_tokens": 512},
+    }
+    res = await contract_with(OpenRouterBackendType(provider_factory=factory)).test(
+        cfg, {"api_key": "sk-or-test"}, sink=sink, budget=0.000188
+    )
+    assert res["ok"] is True
+    assert len(seen_bodies) == 1
+    sent = seen_bodies[0]
+    assert sent["reasoning"] == {"effort": "low"}
+    assert sent["max_tokens"] <= 512
+    assert sent["provider"]["only"] == ["cheap/fp4"]
+    max_price = {k: float(v) for k, v in sent["provider"]["max_price"].items()}
+    assert max_price == {"prompt": pytest.approx(0.0356), "completion": pytest.approx(0.0815), "request": 0.0}
+    reserved = [ev[1] for ev in sink.events if ev[0] == "reserve"]
+    assert len(reserved) == 1 and reserved[0] <= 0.000188
+
+
+@pytest.mark.asyncio
+async def test_test_disables_default_enabled_optional_reasoning_under_probe_budget():
+    from subtitle_translator.backends.openrouter import OpenRouterProvider
+    from subtitle_translator.backends.openrouter_backend import OpenRouterBackendType
+
+    seen_bodies = []
+
+    def handler(request):
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "qwen/qwen3-next",
+                            "pricing": {"prompt": "0.0000001", "completion": "0.0000002"},
+                            "top_provider": {"max_completion_tokens": 32768},
+                            "reasoning": {
+                                "mandatory": False,
+                                "default_enabled": True,
+                                "supported_efforts": ["high", "medium", "low", "none"],
+                                "default_effort": "medium",
+                            },
+                            "supported_parameters": [
+                                "temperature",
+                                "max_tokens",
+                                "reasoning",
+                                "response_format",
+                            ],
+                        }
+                    ]
+                },
+            )
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        source = json.loads(body["messages"][-1]["content"])
+        content = json.dumps(
+            {"translations": [{"index": line["index"], "content": "Rendben."} for line in source]}
+        )
+        return httpx.Response(
+            200,
+            json={
+                "id": "gen-2",
+                "model": "qwen/qwen3-next",
+                "choices": [{"message": {"content": content}}],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 15,
+                    "total_tokens": 115,
+                    "cost": 0.000013,
+                },
+            },
+        )
+
+    def factory(settings):
+        provider = OpenRouterProvider(settings)
+        provider._model_params_fetched = True
+        provider._model_params_cache["qwen/qwen3-next"] = [
+            "temperature",
+            "max_tokens",
+            "reasoning",
+            "response_format",
+        ]
+        provider._model_reasoning_cache["qwen/qwen3-next"] = {
+            "mandatory": False,
+            "default_enabled": True,
+            "supported_efforts": ["high", "medium", "low", "none"],
+            "default_effort": "medium",
+        }
+        provider._model_max_output_cache["qwen/qwen3-next"] = 32768
+        provider._model_price_cache["qwen/qwen3-next"] = (0.0000001, 0.0000002)
+        provider._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://openrouter.ai/api/v1"
+        )
+        return provider
+
+    cfg = {
+        "settings": {},
+        "connection": {
+            "id": "c1",
+            "type": "openrouter",
+            "enabled": True,
+            "settings": {"model": "qwen/qwen3-next", "reasoning": "medium"},
+        },
+        "limits": {"input_tokens": 4096, "output_tokens": 512},
+    }
+    res = await contract_with(OpenRouterBackendType(provider_factory=factory)).test(
+        cfg, {"api_key": "sk-or-test"}, sink=Holds(), budget=0.001
+    )
+    assert res["ok"] is True
+    assert seen_bodies[0]["reasoning"] == {"effort": "none"}
+    assert seen_bodies[0]["max_tokens"] <= 512

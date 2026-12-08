@@ -23,6 +23,7 @@ def test_block_covers_every_served_type_and_marks_secrets():
     assert block["endpoints"] == [
         "api.anthropic.com",
         "generativelanguage.googleapis.com",
+        "models.dev",
         "openrouter.ai",
     ]
 
@@ -45,6 +46,20 @@ def test_the_openai_compatible_address_is_a_destination_and_its_presets_fill_it(
     assert fields["base_url"]["destination"] is True and fields["base_url"]["required"] is True
     assert fields["api_key"]["secret"] is True and fields["api_key"]["required"] is False
     fills = {c["value"]: c["fills"]["base_url"] for c in fields["preset"]["choices"]}
+    assert {
+        "openai",
+        "deepseek",
+        "groq",
+        "mistral",
+        "xai",
+        "moonshot",
+        "zai",
+        "lmstudio",
+        "ollama",
+        "llamacpp",
+        "vllm",
+        "custom",
+    } <= set(fills)
     assert fills["lmstudio"] == "http://localhost:1234/v1" and fills["custom"] == ""
     assert not any("openai" in host or "localhost" in host for host in block["endpoints"])
 

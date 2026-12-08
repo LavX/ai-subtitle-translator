@@ -21,7 +21,11 @@ from subtitle_translator.backends.chat_completions import (
     _strip_trailing_commas as _strip_trailing_commas,  # noqa: F401  (kept importable from here)
 )
 from subtitle_translator.backends.openrouter_sdk import send_completion
-from subtitle_translator.backends.smartfast import SmartFastRouter, SmartFastRoutingError
+from subtitle_translator.backends.smartfast import (
+    SmartFastPolicy,
+    SmartFastRouter,
+    SmartFastRoutingError,
+)
 from subtitle_translator.core.provider import (
     AuthenticationError,  # noqa: F401  (kept importable from here)
     InvalidResponseError,
@@ -788,6 +792,30 @@ class OpenRouterProvider(ChatCompletionsProvider):
         reasoning_config = config_override.reasoning
         use_thinking = config_override.use_thinking_variant
 
+        if reasoning_config is None and getattr(config_override, "_minimize_reasoning", False):
+            await self._ensure_model_params_cache()
+            base_model, _ = split_routing_suffix(model_id)
+            capabilities = self._capability(self._model_reasoning_cache, base_model) or {}
+            raw_efforts = capabilities.get("supported_efforts")
+            efforts = (
+                [e.lower() for e in raw_efforts if isinstance(e, str)]
+                if isinstance(raw_efforts, list)
+                else None
+            )
+            if capabilities.get("mandatory") is True:
+                chosen = next((e for e in ("minimal", "low", "medium") if e in (efforts or ())), None)
+                if chosen is not None:
+                    return final_model_id, {"reasoning": {"effort": chosen}}
+                return final_model_id, {}
+            if capabilities.get("default_enabled") is True:
+                if efforts is None or "none" in efforts:
+                    return final_model_id, {"reasoning": {"effort": "none"}}
+                chosen = next((e for e in ("minimal", "low", "medium") if e in efforts), None)
+                if chosen is not None:
+                    return final_model_id, {"reasoning": {"effort": chosen}}
+                return final_model_id, {}
+            return final_model_id, {}
+
         disabled = reasoning_config is not None and (
             reasoning_config.enabled is False or (reasoning_config.effort or "").lower() == "none"
         )
@@ -949,7 +977,11 @@ class OpenRouterProvider(ChatCompletionsProvider):
         return -(-budget * 100 // answer_percent), 0
 
     def _resolve_max_tokens(
-        self, model_id: str, reasoning_params: dict[str, Any], thinking: bool = False
+        self,
+        model_id: str,
+        reasoning_params: dict[str, Any],
+        thinking: bool = False,
+        hard_cap: int | None = None,
     ) -> int | None:
         """
         Resolve the output budget to send with the request.
@@ -967,6 +999,8 @@ class OpenRouterProvider(ChatCompletionsProvider):
         Args:
             model_id: The model identifier, with any variant suffix
             reasoning_params: The reasoning payload already built for this request
+            thinking: Whether the request uses a thinking variant
+            hard_cap: Optional strict upper bound for bounded probes
 
         Returns:
             The budget to send, or None to let OpenRouter/the provider decide
@@ -978,11 +1012,16 @@ class OpenRouterProvider(ChatCompletionsProvider):
             return None
 
         total, reserved = self._grow_for_reasoning(budget, model_id, reasoning_params, thinking)
+        has_hard_cap = isinstance(hard_cap, int) and not isinstance(hard_cap, bool) and hard_cap > 0
+        if has_hard_cap:
+            total = min(total, hard_cap)
 
         ceiling = _positive_int(self._capability(self._model_max_output_cache, model_id))
         if ceiling is None or ceiling < MIN_OUTPUT_TOKENS:
             return total
         if ceiling - reserved < MIN_OUTPUT_TOKENS:
+            if has_hard_cap:
+                return min(total, ceiling)
             # Clamping here would send a budget the reasoning alone exhausts, which
             # is a request for a reply the model has no room to write. Send none and
             # leave the provider its own ceiling, as it had before a budget existed.
@@ -1271,7 +1310,10 @@ class OpenRouterProvider(ChatCompletionsProvider):
         # it goes out under whichever name the model accepts: a handful take the
         # budget only as max_completion_tokens.
         max_tokens = self._resolve_max_tokens(
-            bare_model, reasoning_params, thinking=reasoned_model.endswith(":thinking")
+            bare_model,
+            reasoning_params,
+            thinking=reasoned_model.endswith(":thinking"),
+            hard_cap=getattr(config_override, "_max_output_tokens_cap", None),
         )
         if max_tokens is not None:
             budget_field = next(
@@ -1364,6 +1406,22 @@ class OpenRouterProvider(ChatCompletionsProvider):
                 reasoning = reasoning_params.get("reasoning", {})
                 if reasoning and reasoning.get("effort") != "none":
                     output_tokens += reasoning.get("max_tokens", 2000)
+                meter = getattr(config_override, "_usage_meter", None)
+                sf_policy = provider_config.smart_fast if provider_config else None
+                if meter is not None and meter.budget is not None and not bare_model.endswith(":free"):
+                    catalog = self._capability(self._model_price_cache, bare_model)
+                    if catalog is not None:
+                        base_policy = sf_policy or SmartFastPolicy()
+                        sf_policy = base_policy.model_copy(
+                            update={
+                                "maxPromptPrice": min(
+                                    base_policy.maxPromptPrice, round(catalog[0] * 1_000_000, 9)
+                                ),
+                                "maxCompletionPrice": min(
+                                    base_policy.maxCompletionPrice, round(catalog[1] * 1_000_000, 9)
+                                ),
+                            }
+                        )
                 decision = await self._smartfast_router.select(
                     self.client,
                     model=model_to_use,
@@ -1372,7 +1430,7 @@ class OpenRouterProvider(ChatCompletionsProvider):
                     context_key=sha256(context.encode()).hexdigest(),
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
-                    policy=provider_config.smart_fast if provider_config else None,
+                    policy=sf_policy,
                     only=provider_config.only if provider_config else None,
                     ignore=provider_config.ignore if provider_config else None,
                     service_tier=payload.get("service_tier"),

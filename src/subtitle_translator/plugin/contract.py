@@ -49,9 +49,12 @@ HEARTBEAT_SECONDS = 10.0
 MAX_ENGINES = 8
 SECRET_FIELDS_V1 = {
     "anthropic": {"api_key"},
+    "claude_code": {"api_key"},
+    "codex_cli": {"api_key"},
     "openrouter": {"api_key"},
     "gemini": {"api_keys"},
     "openai_compatible": {"api_key"},
+    "opencode": {"api_key"},
 }
 
 
@@ -282,6 +285,23 @@ class TranslatorContract:
             ) from None
         backend = self._backend(connection.backend_type)
         connection = decode_secrets(backend, connection)
+        raw_limits = config.get("limits")
+        output_limit = (
+            raw_limits.get("output_tokens") if isinstance(raw_limits, dict) else None
+        )
+        if isinstance(output_limit, int) and not isinstance(output_limit, bool) and output_limit > 0:
+            base = base.model_copy(
+                update={"openrouter_max_tokens": min(base.openrouter_max_tokens, output_limit)}
+            )
+            if connection.backend_type in ("anthropic", "openai_compatible"):
+                patched = dict(connection.settings)
+                cur_max = patched.get("max_tokens")
+                patched["max_tokens"] = (
+                    min(cur_max, output_limit)
+                    if type(cur_max) is int and cur_max > 0
+                    else output_limit
+                )
+                connection = replace(connection, settings=patched)
         context = context or BackendContext()
         if backend.uses_sign_in:
             status = await backend.sign_in_status(connection, context)

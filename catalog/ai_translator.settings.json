@@ -3,6 +3,7 @@
   "endpoints": [
     "api.anthropic.com",
     "generativelanguage.googleapis.com",
+    "models.dev",
     "openrouter.ai"
   ],
   "engine": [
@@ -65,7 +66,7 @@
           "key": "model",
           "type": "live_choice",
           "label": "Model",
-          "default": "claude-haiku-4-5",
+          "default": "claude-haiku-5-5",
           "required": false,
           "secret": false,
           "destination": false,
@@ -137,7 +138,7 @@
           "help_url": null,
           "choices": [],
           "min": 256,
-          "max": 64000,
+          "max": 128000,
           "group": null,
           "show_when": null
         },
@@ -171,6 +172,212 @@
           "min": 0,
           "max": 100000,
           "group": null,
+          "show_when": null
+        }
+      ]
+    },
+    "claude_code": {
+      "name": "Claude Code",
+      "sign_in": false,
+      "login": null,
+      "connection": [
+        {
+          "key": "model",
+          "type": "live_choice",
+          "label": "Model",
+          "default": "claude/sonnet",
+          "required": true,
+          "secret": false,
+          "destination": false,
+          "help": "Runs Claude Code (claude -p) inside the isolated AI Harness container.",
+          "help_url": null,
+          "choices": [],
+          "min": null,
+          "max": null,
+          "group": null,
+          "show_when": null
+        },
+        {
+          "key": "base_url",
+          "type": "text",
+          "label": "AI Harness address",
+          "default": "http://ai-harness.bazarr.internal:8080/v1",
+          "required": true,
+          "secret": false,
+          "destination": true,
+          "help": "Leave at the default in Bazarr+ to use the managed or configured AI Harness. In standalone mode, point to your bazarr-ai-harness container URL.",
+          "help_url": null,
+          "choices": [],
+          "min": null,
+          "max": null,
+          "group": "Harness server",
+          "show_when": null
+        },
+        {
+          "key": "api_key",
+          "type": "secret",
+          "label": "Harness bearer token",
+          "default": null,
+          "required": false,
+          "secret": true,
+          "destination": false,
+          "help": "Optional. Filled automatically by Bazarr+ when using its managed or configured harness.",
+          "help_url": null,
+          "choices": [],
+          "min": null,
+          "max": null,
+          "group": "Harness server",
+          "show_when": null
+        },
+        {
+          "key": "temperature",
+          "type": "number",
+          "label": "Temperature",
+          "default": 0.3,
+          "required": false,
+          "secret": false,
+          "destination": false,
+          "help": null,
+          "help_url": null,
+          "choices": [],
+          "min": 0,
+          "max": 2,
+          "group": "Tuning",
+          "show_when": null
+        },
+        {
+          "key": "batch_size",
+          "type": "integer",
+          "label": "Lines per request",
+          "default": 60,
+          "required": false,
+          "secret": false,
+          "destination": false,
+          "help": null,
+          "help_url": null,
+          "choices": [],
+          "min": 10,
+          "max": 300,
+          "group": "Tuning",
+          "show_when": null
+        },
+        {
+          "key": "parallel_batches",
+          "type": "integer",
+          "label": "Requests in parallel",
+          "default": 1,
+          "required": false,
+          "secret": false,
+          "destination": false,
+          "help": "CLI harnesses usually run best at 1 or 2 concurrent requests.",
+          "help_url": null,
+          "choices": [],
+          "min": 1,
+          "max": 4,
+          "group": "Tuning",
+          "show_when": null
+        }
+      ]
+    },
+    "codex_cli": {
+      "name": "Codex CLI",
+      "sign_in": false,
+      "login": null,
+      "connection": [
+        {
+          "key": "model",
+          "type": "live_choice",
+          "label": "Model",
+          "default": "codex/gpt-5.4",
+          "required": true,
+          "secret": false,
+          "destination": false,
+          "help": "Runs OpenAI Codex CLI (codex exec) inside the isolated AI Harness container.",
+          "help_url": null,
+          "choices": [],
+          "min": null,
+          "max": null,
+          "group": null,
+          "show_when": null
+        },
+        {
+          "key": "base_url",
+          "type": "text",
+          "label": "AI Harness address",
+          "default": "http://ai-harness.bazarr.internal:8080/v1",
+          "required": true,
+          "secret": false,
+          "destination": true,
+          "help": "Leave at the default in Bazarr+ to use the managed or configured AI Harness. In standalone mode, point to your bazarr-ai-harness container URL.",
+          "help_url": null,
+          "choices": [],
+          "min": null,
+          "max": null,
+          "group": "Harness server",
+          "show_when": null
+        },
+        {
+          "key": "api_key",
+          "type": "secret",
+          "label": "Harness bearer token",
+          "default": null,
+          "required": false,
+          "secret": true,
+          "destination": false,
+          "help": "Optional. Filled automatically by Bazarr+ when using its managed or configured harness.",
+          "help_url": null,
+          "choices": [],
+          "min": null,
+          "max": null,
+          "group": "Harness server",
+          "show_when": null
+        },
+        {
+          "key": "temperature",
+          "type": "number",
+          "label": "Temperature",
+          "default": 0.3,
+          "required": false,
+          "secret": false,
+          "destination": false,
+          "help": null,
+          "help_url": null,
+          "choices": [],
+          "min": 0,
+          "max": 2,
+          "group": "Tuning",
+          "show_when": null
+        },
+        {
+          "key": "batch_size",
+          "type": "integer",
+          "label": "Lines per request",
+          "default": 60,
+          "required": false,
+          "secret": false,
+          "destination": false,
+          "help": null,
+          "help_url": null,
+          "choices": [],
+          "min": 10,
+          "max": 300,
+          "group": "Tuning",
+          "show_when": null
+        },
+        {
+          "key": "parallel_batches",
+          "type": "integer",
+          "label": "Requests in parallel",
+          "default": 1,
+          "required": false,
+          "secret": false,
+          "destination": false,
+          "help": "CLI harnesses usually run best at 1 or 2 concurrent requests.",
+          "help_url": null,
+          "choices": [],
+          "min": 1,
+          "max": 4,
+          "group": "Tuning",
           "show_when": null
         }
       ]
@@ -352,6 +559,118 @@
               }
             },
             {
+              "value": "deepseek",
+              "label": "DeepSeek",
+              "fills": {
+                "base_url": "https://api.deepseek.com",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "groq",
+              "label": "Groq",
+              "fills": {
+                "base_url": "https://api.groq.com/openai/v1",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "mistral",
+              "label": "Mistral",
+              "fills": {
+                "base_url": "https://api.mistral.ai/v1",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "xai",
+              "label": "xAI (Grok)",
+              "fills": {
+                "base_url": "https://api.x.ai/v1",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "together",
+              "label": "Together AI",
+              "fills": {
+                "base_url": "https://api.together.ai/v1",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "fireworks",
+              "label": "Fireworks AI",
+              "fills": {
+                "base_url": "https://api.fireworks.ai/inference/v1",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "cerebras",
+              "label": "Cerebras",
+              "fills": {
+                "base_url": "https://api.cerebras.ai/v1",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "moonshot",
+              "label": "Moonshot AI (Kimi)",
+              "fills": {
+                "base_url": "https://api.moonshot.ai/v1",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "alibaba",
+              "label": "Alibaba Cloud (Qwen)",
+              "fills": {
+                "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "zai",
+              "label": "Z.ai (GLM)",
+              "fills": {
+                "base_url": "https://api.z.ai/api/paas/v4",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "deepinfra",
+              "label": "DeepInfra",
+              "fills": {
+                "base_url": "https://api.deepinfra.com/v1/openai",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "sambanova",
+              "label": "SambaNova",
+              "fills": {
+                "base_url": "https://api.sambanova.ai/v1",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "nvidia",
+              "label": "NVIDIA NIM",
+              "fills": {
+                "base_url": "https://integrate.api.nvidia.com/v1",
+                "parallel_batches": 4
+              }
+            },
+            {
+              "value": "huggingface",
+              "label": "Hugging Face",
+              "fills": {
+                "base_url": "https://router.huggingface.co/v1",
+                "parallel_batches": 4
+              }
+            },
+            {
               "value": "lmstudio",
               "label": "LM Studio",
               "fills": {
@@ -364,6 +683,22 @@
               "label": "Ollama",
               "fills": {
                 "base_url": "http://localhost:11434/v1",
+                "parallel_batches": 1
+              }
+            },
+            {
+              "value": "llamacpp",
+              "label": "llama.cpp",
+              "fills": {
+                "base_url": "http://localhost:8080/v1",
+                "parallel_batches": 1
+              }
+            },
+            {
+              "value": "vllm",
+              "label": "vLLM",
+              "fills": {
+                "base_url": "http://localhost:8000/v1",
                 "parallel_batches": 1
               }
             },
@@ -405,7 +740,7 @@
           "required": false,
           "secret": true,
           "destination": false,
-          "help": "Only if the server asks for one. LM Studio and Ollama need none.",
+          "help": "Required for cloud providers. Local servers such as LM Studio, Ollama, llama.cpp and vLLM usually need none.",
           "help_url": null,
           "choices": [],
           "min": null,
@@ -421,7 +756,7 @@
           "required": true,
           "secret": false,
           "destination": false,
-          "help": "Pick one the server has loaded, or type its id.",
+          "help": "Pick a model from the list, or type its id.",
           "help_url": null,
           "choices": [],
           "min": null,
@@ -469,7 +804,7 @@
           "required": false,
           "secret": false,
           "destination": false,
-          "help": "A local server usually answers one request at a time.",
+          "help": "Cloud providers handle several requests at once; local servers usually answer one at a time.",
           "help_url": null,
           "choices": [],
           "min": 1,
@@ -523,6 +858,109 @@
           "min": 0,
           "max": 100000,
           "group": null,
+          "show_when": null
+        }
+      ]
+    },
+    "opencode": {
+      "name": "OpenCode",
+      "sign_in": false,
+      "login": null,
+      "connection": [
+        {
+          "key": "model",
+          "type": "live_choice",
+          "label": "Model",
+          "default": "opencode/big-pickle",
+          "required": true,
+          "secret": false,
+          "destination": false,
+          "help": "Runs OpenCode (opencode run) inside the isolated AI Harness container.",
+          "help_url": null,
+          "choices": [],
+          "min": null,
+          "max": null,
+          "group": null,
+          "show_when": null
+        },
+        {
+          "key": "base_url",
+          "type": "text",
+          "label": "AI Harness address",
+          "default": "http://ai-harness.bazarr.internal:8080/v1",
+          "required": true,
+          "secret": false,
+          "destination": true,
+          "help": "Leave at the default in Bazarr+ to use the managed or configured AI Harness. In standalone mode, point to your bazarr-ai-harness container URL.",
+          "help_url": null,
+          "choices": [],
+          "min": null,
+          "max": null,
+          "group": "Harness server",
+          "show_when": null
+        },
+        {
+          "key": "api_key",
+          "type": "secret",
+          "label": "Harness bearer token",
+          "default": null,
+          "required": false,
+          "secret": true,
+          "destination": false,
+          "help": "Optional. Filled automatically by Bazarr+ when using its managed or configured harness.",
+          "help_url": null,
+          "choices": [],
+          "min": null,
+          "max": null,
+          "group": "Harness server",
+          "show_when": null
+        },
+        {
+          "key": "temperature",
+          "type": "number",
+          "label": "Temperature",
+          "default": 0.3,
+          "required": false,
+          "secret": false,
+          "destination": false,
+          "help": null,
+          "help_url": null,
+          "choices": [],
+          "min": 0,
+          "max": 2,
+          "group": "Tuning",
+          "show_when": null
+        },
+        {
+          "key": "batch_size",
+          "type": "integer",
+          "label": "Lines per request",
+          "default": 40,
+          "required": false,
+          "secret": false,
+          "destination": false,
+          "help": null,
+          "help_url": null,
+          "choices": [],
+          "min": 10,
+          "max": 300,
+          "group": "Tuning",
+          "show_when": null
+        },
+        {
+          "key": "parallel_batches",
+          "type": "integer",
+          "label": "Requests in parallel",
+          "default": 1,
+          "required": false,
+          "secret": false,
+          "destination": false,
+          "help": "CLI harnesses usually run best at 1 or 2 concurrent requests.",
+          "help_url": null,
+          "choices": [],
+          "min": 1,
+          "max": 4,
+          "group": "Tuning",
           "show_when": null
         }
       ]

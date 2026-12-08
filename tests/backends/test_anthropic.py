@@ -11,9 +11,12 @@ from subtitle_translator.backends.anthropic import (
     ANTHROPIC_DEFAULT_BATCH_SIZE,
     ANTHROPIC_DEFAULT_MAX_TOKENS,
     ANTHROPIC_DEFAULT_MODEL,
+    ANTHROPIC_FALLBACK_MODELS,
     AnthropicBackendType,
+    AnthropicProvider,
 )
 from subtitle_translator.core.backends import BackendContext, Connection
+from subtitle_translator.core.batch_processor import BatchProcessor
 from subtitle_translator.core.errors import (
     AuthenticationError,
     DependencyUnavailableError,
@@ -79,6 +82,9 @@ def test_validate_defaults_and_rejects_bad_inputs():
     assert ok.patch["batch_size"] == ANTHROPIC_DEFAULT_BATCH_SIZE
     assert ok.patch["max_tokens"] == ANTHROPIC_DEFAULT_MAX_TOKENS
     assert ok.patch["temperature"] == 0.3
+
+    maxed = backend.validate({"max_tokens": 128000}, {"api_key": "sk-ant-valid"})
+    assert maxed.ok and maxed.patch["max_tokens"] == 128000
 
     missing_key = backend.validate({}, {})
     assert not missing_key.ok and "api_key" in missing_key.errors
@@ -273,14 +279,35 @@ async def test_transport_errors_and_timeout():
 
 
 async def test_options_health_check_and_backend_test():
+    catalog = {
+        "anthropic": {
+            "models": {
+                "claude-haiku-5-5": {
+                    "name": "Claude Haiku 5.5",
+                    "release_date": "2026-10-07",
+                    "cost": {"input": 0.1, "output": 0.5},
+                    "limit": {"context": 1000000},
+                },
+                "claude-sonnet-5-5": {
+                    "name": "Claude Sonnet 5.5",
+                    "release_date": "2026-09-28",
+                    "cost": {"input": 2.0, "output": 10.0},
+                    "limit": {"context": 1000000},
+                },
+            }
+        }
+    }
+
     def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://models.dev/api.json":
+            return httpx.Response(200, json=catalog)
         if request.method == "GET" and request.url.path.endswith("/models"):
             return httpx.Response(
                 200,
                 json={
                     "data": [
-                        {"id": "claude-haiku-4-5", "display_name": "Claude Haiku 4.5"},
-                        {"id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5"},
+                        {"id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5"},
+                        {"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5"},
                     ]
                 },
             )
@@ -293,17 +320,87 @@ async def test_options_health_check_and_backend_test():
 
     backend = AnthropicBackendType(transport=httpx.MockTransport(handler))
     choices = await backend.options("model", {}, {"api_key": "sk-ant-test"}, BackendContext())
-    assert [(c.value, c.label) for c in choices] == [
-        ("claude-haiku-4-5", "Claude Haiku 4.5"),
-        ("claude-sonnet-4-5", "Claude Sonnet 4.5"),
+    assert [
+        (c.value, c.label, c.prompt_price, c.completion_price, c.context_length)
+        for c in choices
+    ] == [
+        ("claude-haiku-5-5", "Claude Haiku 5.5", 0.1, 0.5, 1000000),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5", 2.0, 10.0, 1000000),
     ]
 
-    with pytest.raises(AuthenticationError):
-        await backend.options("model", {}, {}, BackendContext())
+    # Unkeyed options (e.g. unsaved draft form) use models.dev catalog with prices.
+    unkeyed = await backend.options("model", {}, {}, BackendContext())
+    assert [(c.value, c.prompt_price, c.completion_price) for c in unkeyed] == [
+        ("claude-haiku-5-5", 0.1, 0.5),
+        ("claude-sonnet-5-5", 2.0, 10.0),
+    ]
 
-    conn = Connection("ant", "anthropic", settings={"model": "claude-haiku-4-5"}, secrets={"api_key": "sk-ant-test"})
+    # Offline fallback returns ANTHROPIC_FALLBACK_MODELS when models.dev is unreachable.
+    offline = AnthropicBackendType(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(503))
+    )
+    fallback = await offline.options("model", {}, {}, BackendContext())
+    assert [(c.value, c.label) for c in fallback] == list(ANTHROPIC_FALLBACK_MODELS)
+
+    # AnthropicProvider.get_available_models() itself still requires an API key.
+    with pytest.raises(AuthenticationError):
+        await AnthropicProvider("").get_available_models()
+
+    conn = Connection("ant", "anthropic", settings={"model": "claude-haiku-5-5"}, secrets={"api_key": "sk-ant-test"})
     ob = backend.open(conn, CoreSettings(request_timeout=5.0), BackendContext())
     assert await ob.provider.health_check() is True
 
     outcome = await backend.test(conn, CoreSettings(request_timeout=5.0), BackendContext())
     assert outcome.ok is True
+
+
+async def test_temperature_refusal_relaxes_and_remembers_without_double_hold():
+    seen_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if "temperature" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "temperature is not supported for claude-opus-5-5",
+                    }
+                },
+            )
+        return httpx.Response(200, json=_ok_body(model="claude-opus-5-5"))
+
+    ob = opened(
+        handler,
+        model="claude-opus-5-5",
+        max_tokens=1000,
+        price_input_per_million=4.0,
+        price_output_per_million=20.0,
+    )
+    probe_meter = UsageMeter(budget=10.0)
+    probe_cfg = ob.config.for_operation()
+    probe_cfg._usage_meter = probe_meter
+    await ob.provider.translate_batch(BATCH, config_override=probe_cfg)
+    one_call_budget = probe_meter.reserved * 1.1
+
+    fresh = opened(
+        handler,
+        model="claude-opus-5-5",
+        max_tokens=1000,
+        price_input_per_million=4.0,
+        price_output_per_million=20.0,
+    )
+    meter = UsageMeter(budget=one_call_budget)
+    processor = BatchProcessor(fresh.provider, CoreSettings(max_retries=0), meter=meter)
+    result = await processor.process_all_batches(
+        BATCH.lines, "en", "hu", batch_size=10, model="claude-opus-5-5"
+    )
+    assert result.success
+    assert meter.reserved == pytest.approx(0.0)
+    assert meter.cost == pytest.approx(150 * 4.0 / 1e6 + 50 * 20.0 / 1e6)
+
+    # A subsequent batch on the same provider omits temperature immediately.
+    await fresh.provider.translate_batch(BATCH, config_override=fresh.config)
+    assert "temperature" not in seen_bodies[-1]

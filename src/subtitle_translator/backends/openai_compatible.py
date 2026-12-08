@@ -16,6 +16,11 @@ from urllib.parse import urlsplit
 import httpx
 
 from subtitle_translator.backends.chat_completions import retry_after_of
+from subtitle_translator.backends.models_dev import (
+    choices_for_provider,
+    enrich_live_models,
+    fetch_models_dev,
+)
 from subtitle_translator.backends.openai_compat import OpenAICompatProvider
 from subtitle_translator.core.backends import (
     BackendContext,
@@ -71,6 +76,8 @@ class Preset:
     relaxable: tuple[str, ...] = ()
     response_format: Mapping[str, Any] | None = field(default=None, hash=False)
     parallel_batches: int = 1
+    models_dev_id: str | None = None
+    requires_price: bool = False
 
 
 PRESETS = {
@@ -83,11 +90,141 @@ PRESETS = {
         output_limit="max_completion_tokens",
         relaxable=("temperature",),
         parallel_batches=4,
+        models_dev_id="openai",
+        requires_price=True,
+    ),
+    "deepseek": Preset(
+        "deepseek",
+        "DeepSeek",
+        "https://api.deepseek.com",
+        output_limit="max_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="deepseek",
+    ),
+    "groq": Preset(
+        "groq",
+        "Groq",
+        "https://api.groq.com/openai/v1",
+        output_limit="max_completion_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="groq",
+    ),
+    "mistral": Preset(
+        "mistral",
+        "Mistral",
+        "https://api.mistral.ai/v1",
+        output_limit="max_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="mistral",
+    ),
+    "xai": Preset(
+        "xai",
+        "xAI (Grok)",
+        "https://api.x.ai/v1",
+        output_limit="max_completion_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="xai",
+    ),
+    "together": Preset(
+        "together",
+        "Together AI",
+        "https://api.together.ai/v1",
+        output_limit="max_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="togetherai",
+    ),
+    "fireworks": Preset(
+        "fireworks",
+        "Fireworks AI",
+        "https://api.fireworks.ai/inference/v1",
+        output_limit="max_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="fireworks-ai",
+    ),
+    "cerebras": Preset(
+        "cerebras",
+        "Cerebras",
+        "https://api.cerebras.ai/v1",
+        output_limit="max_completion_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="cerebras",
+    ),
+    "moonshot": Preset(
+        "moonshot",
+        "Moonshot AI (Kimi)",
+        "https://api.moonshot.ai/v1",
+        output_limit="max_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="moonshotai",
+    ),
+    "alibaba": Preset(
+        "alibaba",
+        "Alibaba Cloud (Qwen)",
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        output_limit="max_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="alibaba",
+    ),
+    "zai": Preset(
+        "zai",
+        "Z.ai (GLM)",
+        "https://api.z.ai/api/paas/v4",
+        output_limit="max_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="zai",
+    ),
+    "deepinfra": Preset(
+        "deepinfra",
+        "DeepInfra",
+        "https://api.deepinfra.com/v1/openai",
+        output_limit="max_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="deepinfra",
+    ),
+    "sambanova": Preset(
+        "sambanova",
+        "SambaNova",
+        "https://api.sambanova.ai/v1",
+        output_limit="max_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="sambanova",
+    ),
+    "nvidia": Preset(
+        "nvidia",
+        "NVIDIA NIM",
+        "https://integrate.api.nvidia.com/v1",
+        output_limit="max_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="nvidia",
+    ),
+    "huggingface": Preset(
+        "huggingface",
+        "Hugging Face",
+        "https://router.huggingface.co/v1",
+        output_limit="max_tokens",
+        relaxable=("temperature",),
+        parallel_batches=4,
+        models_dev_id="huggingface",
     ),
     "lmstudio": Preset(
         "lmstudio", "LM Studio", "http://localhost:1234/v1", response_format=TRANSLATIONS_SCHEMA
     ),
     "ollama": Preset("ollama", "Ollama", "http://localhost:11434/v1"),
+    "llamacpp": Preset("llamacpp", "llama.cpp", "http://localhost:8080/v1"),
+    "vllm": Preset("vllm", "vLLM", "http://localhost:8000/v1"),
     "custom": Preset("custom", "OpenAI-compatible server", ""),
 }
 DEFAULT_PRESET = "custom"
@@ -148,6 +285,7 @@ class OpenAICompatibleServerProvider(OpenAICompatProvider):
         settings: CoreSettings | None = None,
         client: httpx.AsyncClient | None = None,
         clock: Callable[[], float] = time.time,
+        name: str = "openai_compatible",
     ) -> None:
         super().__init__(
             base_url,
@@ -155,7 +293,7 @@ class OpenAICompatibleServerProvider(OpenAICompatProvider):
             default_model=model,
             settings=settings,
             client=client,
-            name="openai_compatible",
+            name=name,
             clock=clock,
             price_input=price_input,
             price_output=price_output,
@@ -219,8 +357,8 @@ class OpenAICompatibleServerProvider(OpenAICompatProvider):
 class OpenAICompatibleBackendType(BackendType):
     type_id = "openai_compatible"
     display_name = "OpenAI-compatible server"
-    # No fixed host: the address is a destination the user sets, not an endpoint of the package.
-    endpoints = ()
+    # The user chooses or edits the server address per connection; only the model catalog host is fixed.
+    endpoints = ("models.dev",)
 
     def __init__(
         self, transport: httpx.AsyncBaseTransport | None = None, clock: Callable[[], float] = time.time
@@ -258,14 +396,14 @@ class OpenAICompatibleBackendType(BackendType):
                 "api_key",
                 FieldType.SECRET,
                 "API key",
-                help="Only if the server asks for one. LM Studio and Ollama need none.",
+                help="Required for cloud providers. Local servers such as LM Studio, Ollama, llama.cpp and vLLM usually need none.",
             ),
             SettingField(
                 "model",
                 FieldType.LIVE_CHOICE,
                 "Model",
                 required=True,
-                help="Pick one the server has loaded, or type its id.",
+                help="Pick a model from the list, or type its id.",
             ),
             SettingField(
                 "temperature", FieldType.NUMBER, "Temperature", default=0.3, minimum=0, maximum=2
@@ -286,7 +424,7 @@ class OpenAICompatibleBackendType(BackendType):
                 default=1,
                 minimum=1,
                 maximum=10,
-                help="A local server usually answers one request at a time.",
+                help="Cloud providers handle several requests at once; local servers usually answer one at a time.",
             ),
             SettingField(
                 "max_tokens",
@@ -355,7 +493,9 @@ class OpenAICompatibleBackendType(BackendType):
                 patch[key] = price
             except (TypeError, ValueError):
                 errors[key] = f"{label} is a number from 0 to 100000"
-        if preset.id == "openai" and not (patch.get("price_input_per_million") or patch.get("price_output_per_million")):
+        if preset.requires_price and not (
+            patch.get("price_input_per_million") or patch.get("price_output_per_million")
+        ):
             errors["price_input_per_million"] = "The OpenAI preset needs its prices so the budget can hold each call"
         return Validation(patch=patch, errors=errors)
 
@@ -415,8 +555,7 @@ class OpenAICompatibleBackendType(BackendType):
         )
 
     async def options(self, field, settings, secrets, context) -> list[Choice]:
-        """The models the server lists. None when it lists nothing, cannot be reached or wants a
-        key it was not given; the form then takes the model as free text."""
+        """The models the server lists, or the models.dev catalog for cloud presets."""
         if field != "model":
             return []
         preset = PRESETS.get(str(settings.get("preset") or DEFAULT_PRESET), PRESETS[DEFAULT_PRESET])
@@ -424,14 +563,30 @@ class OpenAICompatibleBackendType(BackendType):
         if problem:
             return []
         api_key = str(secrets.get("api_key") or "").strip() or None
-        base = CoreSettings(request_timeout=15.0)
-        provider = self._provider(
-            {"preset": preset.id, "base_url": base_url}, api_key, base
+        catalog = (
+            await fetch_models_dev(self._transport, self._clock)
+            if preset.models_dev_id is not None
+            else None
         )
-        try:
-            models = await provider.get_available_models()
-        except (TranslationProviderError, httpx.HTTPError, ValueError):
-            return []
-        finally:
-            await provider.close()
+        should_query_live = (
+            preset.models_dev_id is None
+            or api_key is not None
+            or base_url.rstrip("/") != preset.base_url.rstrip("/")
+        )
+        models: list[dict[str, Any]] = []
+        if should_query_live:
+            base = CoreSettings(request_timeout=15.0)
+            provider = self._provider(
+                {"preset": preset.id, "base_url": base_url}, api_key, base
+            )
+            try:
+                models = await provider.get_available_models()
+            except (TranslationProviderError, httpx.HTTPError, ValueError):
+                models = []
+            finally:
+                await provider.close()
+        if preset.models_dev_id is not None:
+            if models:
+                return enrich_live_models(models, catalog, preset.models_dev_id)
+            return choices_for_provider(catalog, preset.models_dev_id)
         return [Choice(item["id"], item["name"]) for item in models]
