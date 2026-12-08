@@ -12,8 +12,10 @@ from bazarr_plugin_sdk.testing import run_conformance  # noqa: E402
 
 from subtitle_translator.core.backends import BackendRegistry, RegisteredBackend  # noqa: E402
 from subtitle_translator.plugin.sdk_binding import (  # noqa: E402
+    PROGRESS_FLUSH_INTERVAL,
     BuiltinTranslatorPlugin,
     ExtensionTranslatorPlugin,
+    _SdkSink,
 )
 from tests.core.engine_fakes import ScriptedBackend, ScriptedProvider  # noqa: E402
 from tests.plugin.test_translate import request  # noqa: E402
@@ -23,8 +25,11 @@ def test_builtin_plugin_describes_the_builtin_scope():
     facts = BuiltinTranslatorPlugin().describe()
     assert [t["type"] for t in facts["backend_types"]] == [
         "anthropic",
+        "claude_code",
+        "codex_cli",
         "gemini",
         "openai_compatible",
+        "opencode",
         "openrouter",
     ]
 
@@ -206,3 +211,31 @@ def test_conformance():
             }
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_sdk_sink_flushes_trailing_progress_after_burst():
+    assert PROGRESS_FLUSH_INTERVAL > 0.1
+    seen = []
+    ctx, _ = fake_context()
+    ctx.progress = lambda done, total, message: seen.append((done, total, message))
+    sink = _SdkSink(ctx, min_interval=0.02)
+    try:
+        sink.progress(0, 859, "Batch 1: request timed out")
+        sink.progress(0, 859, "Batch 1: recovering with smaller 20-line requests")
+        sink.progress(0, 859, "Batch 1: request in progress for 20 lines (attempt 3)")
+        assert seen == [(0, 859, "Batch 1: request timed out")]
+        await asyncio.sleep(0.05)
+        assert seen == [
+            (0, 859, "Batch 1: request timed out"),
+            (0, 859, "Batch 1: request in progress for 20 lines (attempt 3)"),
+        ]
+
+        # close() cancels any pending timer before it can fire
+        sink.progress(10, 859, "Batch 2: request in progress")
+        sink.progress(10, 859, "Batch 2: trailing update")
+        sink.close()
+        await asyncio.sleep(0.05)
+        assert seen[-1] == (10, 859, "Batch 2: request in progress")
+    finally:
+        sink.close()

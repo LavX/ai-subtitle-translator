@@ -137,6 +137,8 @@ class TranslationConfig(BaseModel):
     _smartfast_session_id: str | None = PrivateAttr(default=None)
     # The meter of the attempt this request belongs to; attached by the batch processor.
     _usage_meter: Any = PrivateAttr(default=None)
+    _max_output_tokens_cap: int | None = PrivateAttr(default=None)
+    _minimize_reasoning: bool = PrivateAttr(default=False)
 
     def for_operation(self, job_id: str | None = None) -> "TranslationConfig":
         """Copy options and bind an opaque internal identity to one operation."""

@@ -229,8 +229,13 @@ class BackendType(ABC):
         open() refuses raises open()'s error before anything is sent."""
         opened = self.open(connection, base, context)
         meter = meter or UsageMeter()
-        config = opened.config.for_operation()
+        config = opened.config.for_operation().model_copy(
+            update={"reasoning": None, "use_thinking_variant": False}
+        )
         config._usage_meter = meter
+        config._minimize_reasoning = True
+        if base.openrouter_max_tokens > 0:
+            config._max_output_tokens_cap = base.openrouter_max_tokens
         try:
             with call_scope() as holds:
                 try:

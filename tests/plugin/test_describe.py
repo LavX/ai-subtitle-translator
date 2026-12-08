@@ -40,7 +40,10 @@ def test_the_real_builtin_scope_serves_the_built_in_back_ends():
     facts = TranslatorContract(PluginScope.builtin()).describe()
     assert [t["type"] for t in facts["backend_types"]] == [
         "anthropic",
+        "claude_code",
+        "codex_cli",
         "gemini",
         "openai_compatible",
+        "opencode",
         "openrouter",
     ]

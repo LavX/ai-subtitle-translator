@@ -12,6 +12,13 @@ from subtitle_translator.backends.chat_completions import (
     priced_cost,
     retry_after_of,
 )
+from subtitle_translator.backends.models_dev import (
+    choices_for_provider,
+    context_length,
+    fetch_models_dev,
+    lookup_catalog_meta,
+    model_prices,
+)
 from subtitle_translator.core.backends import (
     BackendContext,
     BackendType,
@@ -36,7 +43,7 @@ from subtitle_translator.core.errors import (
 from subtitle_translator.core.models import TranslationConfig
 from subtitle_translator.core.provider import TranslationBatch, TranslationResult
 from subtitle_translator.core.settings import CoreSettings
-from subtitle_translator.core.usage import reserve_request
+from subtitle_translator.core.usage import reserve_request, settle_request
 
 if TYPE_CHECKING:
     pass
@@ -45,10 +52,16 @@ logger = logging.getLogger(__name__)
 
 ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 ANTHROPIC_API_VERSION = "2023-06-01"
-ANTHROPIC_DEFAULT_MODEL = "claude-haiku-4-5"
+ANTHROPIC_DEFAULT_MODEL = "claude-haiku-5-5"
 ANTHROPIC_DEFAULT_BATCH_SIZE = 100
 ANTHROPIC_DEFAULT_PARALLEL_BATCHES = 2
 ANTHROPIC_DEFAULT_MAX_TOKENS = 8192
+ANTHROPIC_FALLBACK_MODELS: tuple[tuple[str, str], ...] = (
+    ("claude-haiku-5-5", "Claude Haiku 5.5"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    ("claude-opus-5-5", "Claude Opus 5.5"),
+    ("claude-fable-5-2", "Claude Fable 5.2"),
+)
 
 _CREDIT_MARKERS = ("credit balance", "billing", "quota", "spend limit")
 
@@ -119,6 +132,11 @@ class AnthropicProvider(ChatCompletionsProvider):
         self.settings = settings or CoreSettings()
         self._client = client
         self._clock = clock
+        self._rejected: dict[str, set[str]] = {}
+
+    def adopt_state(self, earlier: Any) -> None:
+        if isinstance(earlier, AnthropicProvider):
+            self._rejected = earlier._rejected
 
     @property
     def provider_name(self) -> str:
@@ -179,15 +197,23 @@ class AnthropicProvider(ChatCompletionsProvider):
             else self.settings.openrouter_temperature
         )
         clamped_temp = max(0.0, min(1.0, float(raw_temp)))
-        return {
+        cap = getattr(config, "_max_output_tokens_cap", None) if config is not None else None
+        max_tokens = (
+            min(self.max_output_tokens, cap)
+            if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
+            else self.max_output_tokens
+        )
+        payload: dict[str, Any] = {
             "model": model_id,
-            "max_tokens": self.max_output_tokens,
+            "max_tokens": max_tokens,
             "system": system,
             "messages": [
                 {"role": "user", "content": self.format_input_for_translation(batch.lines)}
             ],
-            "temperature": clamped_temp,
         }
+        if "temperature" not in self._rejected.get(model_id, ()):
+            payload["temperature"] = clamped_temp
+        return payload
 
     def _worst_case(self, payload: dict[str, Any]) -> float:
         system_bytes = len(str(payload.get("system", "")).encode("utf-8"))
@@ -197,7 +223,8 @@ class AnthropicProvider(ChatCompletionsProvider):
             if isinstance(msg, dict)
         )
         input_cost = (system_bytes + msg_bytes + 16) * self.price_input / 1_000_000
-        output_cost = self.max_output_tokens * self.price_output / 1_000_000
+        output_tokens = int(payload.get("max_tokens") or self.max_output_tokens)
+        output_cost = output_tokens * self.price_output / 1_000_000
         return input_cost + output_cost
 
     def _priced_cost(
@@ -294,28 +321,48 @@ class AnthropicProvider(ChatCompletionsProvider):
 
         model_id = self._model(model, config_override)
         payload = self._payload(batch, model_id, temperature, config_override)
-        if self.prices_requests:
-            await reserve_request(
-                config_override, self._worst_case(payload), self.provider_name, model_id
-            )
+        for _ in range(2):
+            reservation = None
+            if self.prices_requests:
+                reservation = await reserve_request(
+                    config_override, self._worst_case(payload), self.provider_name, model_id
+                )
 
-        try:
-            response = await self.client.post(
-                "messages", json=payload, headers=self._headers(api_key)
-            )
-        except httpx.TimeoutException:
-            raise ProviderTimeoutError(
-                "Claude did not answer in time", provider=self.provider_name
-            ) from None
-        except httpx.RequestError as error:
-            raise DependencyUnavailableError(
-                f"Claude could not be reached ({type(error).__name__})",
-                provider=self.provider_name,
-                billing_unknown=not isinstance(error, httpx.ConnectError),
-            ) from None
+            try:
+                response = await self.client.post(
+                    "messages", json=payload, headers=self._headers(api_key)
+                )
+            except httpx.TimeoutException:
+                raise ProviderTimeoutError(
+                    "Claude did not answer in time", provider=self.provider_name
+                ) from None
+            except httpx.RequestError as error:
+                raise DependencyUnavailableError(
+                    f"Claude could not be reached ({type(error).__name__})",
+                    provider=self.provider_name,
+                    billing_unknown=not isinstance(error, httpx.ConnectError),
+                ) from None
 
-        if response.status_code >= 400:
-            raise self._classify_response(response, model_id)
+            if response.status_code == 400 and "temperature" in payload:
+                _err_type, msg = _parse_anthropic_error(response)
+                if "temperature" in msg.lower() or "temperature" in response.text.lower():
+                    refusal = TranslationProviderError(
+                        "optional field refused", provider=self.provider_name
+                    )
+                    self._attach_error_usage(refusal, response)
+                    await settle_request(
+                        config_override, reservation, refusal.tokens_used, refusal.cost
+                    )
+                    self._rejected.setdefault(model_id, set()).add("temperature")
+                    payload.pop("temperature", None)
+                    logger.info(
+                        "Claude rejected temperature for %s; retrying without it", model_id
+                    )
+                    continue
+
+            if response.status_code >= 400:
+                raise self._classify_response(response, model_id)
+            break
 
         try:
             data = response.json()
@@ -468,7 +515,7 @@ class AnthropicBackendType(BackendType):
 
     type_id = "anthropic"
     display_name = "Claude (Anthropic)"
-    endpoints = ("api.anthropic.com",)
+    endpoints = ("api.anthropic.com", "models.dev")
 
     def __init__(
         self, transport: httpx.AsyncBaseTransport | None = None, clock: Callable[[], float] = time.time
@@ -521,7 +568,7 @@ class AnthropicBackendType(BackendType):
                 "Output budget per request",
                 default=ANTHROPIC_DEFAULT_MAX_TOKENS,
                 minimum=256,
-                maximum=64000,
+                maximum=128000,
             ),
             SettingField(
                 "price_input_per_million",
@@ -565,7 +612,7 @@ class AnthropicBackendType(BackendType):
         for key, label, default, low, high in (
             ("batch_size", "Lines per request", ANTHROPIC_DEFAULT_BATCH_SIZE, 10, 300),
             ("parallel_batches", "Requests in parallel", ANTHROPIC_DEFAULT_PARALLEL_BATCHES, 1, 10),
-            ("max_tokens", "Output budget per request", ANTHROPIC_DEFAULT_MAX_TOKENS, 256, 64000),
+            ("max_tokens", "Output budget per request", ANTHROPIC_DEFAULT_MAX_TOKENS, 256, 128000),
         ):
             parsed_int = _int_field(settings, key, label, default, low, high, errors)
             if parsed_int is not None:
@@ -642,15 +689,30 @@ class AnthropicBackendType(BackendType):
     ) -> list[Choice]:
         if field != "model":
             return []
+        catalog = await fetch_models_dev(self._transport, self._clock)
         api_key = str(secrets.get("api_key") or "").strip()
         if not api_key:
-            raise AuthenticationError(
-                "Add an Anthropic API key to list models", provider=self.type_id
-            )
+            choices = choices_for_provider(catalog, "anthropic")
+            return choices or [Choice(mid, label) for mid, label in ANTHROPIC_FALLBACK_MODELS]
         base = CoreSettings(request_timeout=15.0)
         provider = self._provider(api_key, settings, base)
         try:
             models = await provider.get_available_models()
         finally:
             await provider.close()
-        return [Choice(item["id"], item["name"]) for item in models]
+        choices = []
+        for item in models:
+            mid = item["id"]
+            meta = lookup_catalog_meta(catalog, "anthropic", mid)
+            inp, outp = model_prices(meta) if meta is not None else (None, None)
+            ctx = context_length(meta) if meta is not None else None
+            choices.append(
+                Choice(
+                    mid,
+                    item["name"],
+                    prompt_price=inp,
+                    completion_price=outp,
+                    context_length=ctx,
+                )
+            )
+        return choices

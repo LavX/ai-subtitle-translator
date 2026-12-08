@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lavx-ai-subtitle-translator"
-version = "2.2.0"
+version = "2.3.0"
 description = "LLM subtitle translation: an importable core with pluggable back ends, and an optional standalone service, by LavX"
 readme = "README.md"
 license = {text = "MIT"}
@@ -36,7 +36,10 @@ dependencies = [
 
 [project.entry-points."subtitle_translator.backends"]
 anthropic = "subtitle_translator.backends.anthropic:AnthropicBackendType"
+claude_code = "subtitle_translator.backends.ai_harness:ClaudeCodeBackendType"
+codex_cli = "subtitle_translator.backends.ai_harness:CodexCliBackendType"
 openai_compatible = "subtitle_translator.backends.openai_compatible:OpenAICompatibleBackendType"
+opencode = "subtitle_translator.backends.ai_harness:OpenCodeBackendType"
 gemini = "subtitle_translator.backends.gemini:GeminiBackendType"
 openrouter = "subtitle_translator.backends.openrouter_backend:OpenRouterBackendType"
 
