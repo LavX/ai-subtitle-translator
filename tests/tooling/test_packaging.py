@@ -23,8 +23,9 @@ def test_name_and_version_agree():
 def test_core_dependencies_are_exactly_the_core():
     deps = PYPROJECT["project"]["dependencies"]
     assert _names(deps) == CORE
-    assert "openrouter==1.1.133" in deps
-    assert any(dep.startswith("pydantic>=") and "<2.13" in dep for dep in deps)
+    assert "openrouter==1.3.273" in deps
+    assert any(dep.startswith("pydantic>=") and "<3" in dep for dep in deps)
+    assert PYPROJECT["project"]["requires-python"] == ">=3.13"
 
 
 def test_server_extra_and_dev_extra():

@@ -1211,7 +1211,7 @@ class BatchProcessor:
         source: Language | None = None,
         target: Language | None = None,
         media: MediaContext | None = None,
-    ) -> AsyncGenerator[tuple[BatchResult, BatchProgress], None]:
+    ) -> AsyncGenerator[tuple[BatchResult, BatchProgress]]:
         """
         Process batches and yield results as they complete.
 
