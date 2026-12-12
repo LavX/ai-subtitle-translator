@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lavx-ai-subtitle-translator"
-version = "2.3.0"
+version = "2.4.0rc1"
 description = "LLM subtitle translation: an importable core with pluggable back ends, and an optional standalone service, by LavX"
 readme = "README.md"
 license = {text = "MIT"}
