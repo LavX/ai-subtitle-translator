@@ -15,10 +15,10 @@ on:
         required: true
         type: choice
         options:
+          - "3.15"
           - "3.14"
           - "3.13"
-          - "3.12"
-        default: "3.14"
+        default: "3.15"
       enable_jit:
         description: "Enable Python JIT compiler"
         required: false
@@ -55,7 +55,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: "3.14"
+          python-version: "3.15"
       - name: Install and test
         run: |
           pip install --upgrade pip
@@ -84,7 +84,7 @@ jobs:
           INPUT_VERSION_TAG: ${{ inputs.version_tag }}
           INPUT_PUSH_LATEST: ${{ inputs.push_latest }}
         run: |
-          PYTHON_VER="${INPUT_PYTHON_VERSION:-3.14}"
+          PYTHON_VER="${INPUT_PYTHON_VERSION:-3.15}"
           if [ -z "$INPUT_ENABLE_JIT" ]; then
             JIT_ENABLED="true"
           else

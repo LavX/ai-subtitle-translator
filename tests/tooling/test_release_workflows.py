@@ -16,7 +16,7 @@ def _tags(ref: str, version_input: str = "", push_latest: str = "false") -> dict
         VERSION_INPUT=version_input,
         PUSH_LATEST=push_latest,
         SHORT_SHA="abc1234",
-        PYTHON_VERSION="3.14",
+        PYTHON_VERSION="3.15",
         JIT_SUFFIX="-jit",
     )
     out = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=True)
