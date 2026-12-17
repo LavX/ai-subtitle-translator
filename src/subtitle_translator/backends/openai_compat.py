@@ -157,12 +157,17 @@ class OpenAICompatProvider(ChatCompletionsProvider):
                 limit = override_ceiling
         meter = getattr(config, "_usage_meter", None)
         if limit is None and price_out > 0 and meter is not None and meter.budget is not None:
+            is_override = bool(
+                getattr(config, "_require_known_price", False)
+                or getattr(config, "_price_override", None) is not None
+            )
             raise InvalidConfigError(
                 "This connection prices output tokens but the request carries no output limit",
                 provider=self._name,
                 field_errors={
                     "max_tokens": "Set an output budget, or pick a model with a known output ceiling"
                 },
+                reason="unknown_model_pricing" if is_override else None,
             )
         messages = payload.get("messages") or []
         input_tokens = sum(

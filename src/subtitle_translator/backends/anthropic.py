@@ -192,12 +192,7 @@ class AnthropicProvider(ChatCompletionsProvider):
             else self.settings.openrouter_temperature
         )
         clamped_temp = max(0.0, min(1.0, float(raw_temp)))
-        cap = getattr(config, "_max_output_tokens_cap", None) if config is not None else None
-        max_tokens = (
-            min(self.max_output_tokens, cap)
-            if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
-            else self.max_output_tokens
-        )
+        max_tokens = self._effective_max_tokens(config)
         payload: dict[str, Any] = {
             "model": model_id,
             "max_tokens": max_tokens,
@@ -209,6 +204,16 @@ class AnthropicProvider(ChatCompletionsProvider):
         if "temperature" not in self._rejected.get(model_id, ()):
             payload["temperature"] = clamped_temp
         return payload
+
+    def _effective_max_tokens(self, config: Optional["TranslationConfig"]) -> int:
+        max_tokens = self.max_output_tokens
+        if config is None:
+            return max_tokens
+        for attr in ("_max_output_tokens_cap", "_output_ceiling_override"):
+            bound = getattr(config, attr, None)
+            if isinstance(bound, int) and not isinstance(bound, bool) and bound > 0:
+                max_tokens = min(max_tokens, bound)
+        return max_tokens
 
     def _effective_prices(self, config: Optional["TranslationConfig"]) -> tuple[float, float]:
         override = getattr(config, "_price_override", None) if config is not None else None
@@ -227,7 +232,7 @@ class AnthropicProvider(ChatCompletionsProvider):
             if isinstance(msg, dict)
         )
         input_cost = (system_bytes + msg_bytes + 16) * price_in / 1_000_000
-        output_tokens = int(payload.get("max_tokens") or self.max_output_tokens)
+        output_tokens = int(payload.get("max_tokens") or self._effective_max_tokens(config))
         output_cost = output_tokens * price_out / 1_000_000
         return input_cost + output_cost
 
@@ -426,7 +431,7 @@ class AnthropicProvider(ChatCompletionsProvider):
                 "%s stopped at its %s-token output budget and the reply may be cut short. "
                 "Lower the batch size or raise the output budget.",
                 model_id,
-                self.max_output_tokens,
+                payload.get("max_tokens") or self.max_output_tokens,
             )
 
         blocks = data.get("content")

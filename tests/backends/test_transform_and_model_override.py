@@ -18,7 +18,13 @@ from subtitle_translator.backends.openrouter import OpenRouterProvider
 from subtitle_translator.backends.openrouter_backend import OpenRouterBackendType
 from subtitle_translator.core.backends import BackendRegistry, Connection, RegisteredBackend
 from subtitle_translator.core.context import Language
-from subtitle_translator.core.engine import EngineError, Line, TranslationEngine, TranslationJob
+from subtitle_translator.core.engine import (
+    EngineError,
+    EngineEvents,
+    Line,
+    TranslationEngine,
+    TranslationJob,
+)
 from subtitle_translator.core.errors import ErrorKind
 from subtitle_translator.core.settings import CoreSettings
 
@@ -321,6 +327,82 @@ async def test_anthropic_model_override_pricing_and_fail_closed():
 
 
 @pytest.mark.asyncio
+async def test_anthropic_model_override_clamps_max_tokens_and_reservation_to_ceiling():
+    sent_bodies: list[dict] = []
+    reserved: list[float] = []
+    catalog = {
+        "anthropic": {
+            "models": {
+                "claude-small-output": {
+                    "cost": {"input": 1.0, "output": 10.0},
+                    "limit": {"output": 4096},
+                },
+                "claude-large-output": {
+                    "cost": {"input": 1.0, "output": 10.0},
+                    "limit": {"output": 65536},
+                },
+            }
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://models.dev/api.json":
+            return httpx.Response(200, json=catalog)
+        body = json.loads(request.content.decode())
+        sent_bodies.append(body)
+        return _anthropic_ok([{"index": "0", "content": "Hi."}], model=body["model"], inp=10, outp=5)
+
+    async def on_reserve(amount: float, model: str) -> str:
+        reserved.append(amount)
+        return f"hold-{len(reserved)}"
+
+    engine = _engine_for(AnthropicBackendType(transport=httpx.MockTransport(handler)))
+    conn = Connection(
+        "ant-big",
+        "anthropic",
+        settings={
+            "model": "claude-opus-5-5",
+            "max_tokens": 32768,
+            "price_input_per_million": 1.0,
+            "price_output_per_million": 10.0,
+        },
+        secrets={"api_key": "sk-ant-bound"},
+    )
+    events = EngineEvents(on_reserve=on_reserve)
+
+    # Overriding to a model with a smaller output ceiling clamps both max_tokens and reservation.
+    # At $10/1M output, 4096 tokens is ~$0.041 (fits inside $0.10), whereas 32768 would be ~$0.328.
+    outcome = await engine.attempt(
+        TranslationJob(
+            source=ENGLISH,
+            target=ENGLISH,
+            lines=[Line(0, "Hi")],
+            model_override="claude-small-output",
+            budget=0.10,
+        ),
+        conn,
+        events=events,
+    )
+    assert outcome.model == "claude-small-output"
+    assert sent_bodies[-1]["max_tokens"] == 4096
+    assert reserved[-1] < 0.05
+
+    # Overriding to a model with a larger ceiling never raises max_tokens above the connection setting.
+    await engine.attempt(
+        TranslationJob(
+            source=ENGLISH,
+            target=ENGLISH,
+            lines=[Line(0, "Hi")],
+            model_override="claude-large-output",
+            budget=1.0,
+        ),
+        conn,
+        events=events,
+    )
+    assert sent_bodies[-1]["max_tokens"] == 32768
+
+
+@pytest.mark.asyncio
 async def test_anthropic_concurrent_overrides_do_not_bleed_prices():
     catalog = {"anthropic": {"models": {"claude-opus-5-5": {"cost": {"input": 10.0, "output": 30.0}}}}}
     entered = asyncio.Event()
@@ -531,6 +613,7 @@ async def test_gemini_and_openai_compatible_and_harness_model_overrides():
             gem_conn,
         )
     assert caught.value.kind is ErrorKind.INVALID_CONFIG
+    assert caught.value.reason == "unknown_model_pricing"
 
     # Gemini: same model with models/ prefix does not fetch models.dev.
     seen_urls.clear()
