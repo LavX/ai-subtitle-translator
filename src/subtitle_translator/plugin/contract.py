@@ -97,10 +97,17 @@ def _meter_sinks(sink: "Sink | None"):
     return usage, reserve
 
 
+_REQUEST_FIELDS = frozenset(
+    {"task_mode", "system_prompt", "chunk_size", "overlap_context", "model_override"}
+)
+
+
 def _settings_fields(field_errors: dict[str, str] | None) -> dict[str, str]:
     """A back end names its own settings; Bazarr+ addresses them as connection.settings.<key>."""
     return {
-        key if key.startswith("connection.") else f"connection.settings.{key}": message
+        key
+        if key.startswith("connection.") or key in _REQUEST_FIELDS
+        else f"connection.settings.{key}": message
         for key, message in (field_errors or {}).items()
     }
 

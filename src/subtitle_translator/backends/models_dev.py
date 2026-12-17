@@ -76,6 +76,15 @@ def context_length(meta: Mapping[str, Any]) -> int | None:
     return None
 
 
+def output_length(meta: Mapping[str, Any]) -> int | None:
+    limit = meta.get("limit")
+    if isinstance(limit, Mapping):
+        out = limit.get("output")
+        if isinstance(out, int) and not isinstance(out, bool) and out > 0:
+            return out
+    return None
+
+
 def _finite_nonneg(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -102,6 +111,21 @@ def lookup_catalog_meta(
     models_map = prov_doc.get("models") if isinstance(prov_doc, Mapping) else None
     meta = models_map.get(model_id) if isinstance(models_map, Mapping) else None
     return meta if isinstance(meta, Mapping) else None
+
+
+async def lookup_model_pricing(
+    provider_id: str,
+    model_id: str,
+    transport: httpx.AsyncBaseTransport | None,
+    clock: Callable[[], float],
+) -> tuple[float | None, float | None, int | None]:
+    """Return (input_per_million, output_per_million, output_limit) from models.dev."""
+    catalog = await fetch_models_dev(transport, clock)
+    meta = lookup_catalog_meta(catalog, provider_id, model_id)
+    if meta is None:
+        return None, None, None
+    inp, outp = model_prices(meta)
+    return inp, outp, output_length(meta)
 
 
 async def fetch_models_dev(

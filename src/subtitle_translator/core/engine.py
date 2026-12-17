@@ -16,6 +16,7 @@ from subtitle_translator.core.backends import (
     BackendRegistry,
     Connection,
     OpenedBackend,
+    clean_model_override,
 )
 from subtitle_translator.core.batch_processor import (
     BatchProcessor,
@@ -38,7 +39,8 @@ from subtitle_translator.core.errors import (
     error_kind,
     most_severe,
 )
-from subtitle_translator.core.models import MAX_LINE_CHARS
+from subtitle_translator.core.models import MAX_LINE_CHARS, MAX_OVERLAP_CONTEXT, TaskMode
+from subtitle_translator.core.prompt import validate_system_prompt, validate_task_mode
 from subtitle_translator.core.settings import CoreSettings
 from subtitle_translator.core.srt_parser import add_rtl_markers
 from subtitle_translator.core.usage import ReserveSink, Usage, UsageMeter
@@ -76,6 +78,11 @@ class TranslationJob:
     budget: float | None = None
     add_rtl_marks: bool = True
     session_id: str | None = None
+    task_mode: TaskMode = "translate"
+    system_prompt: str | None = None
+    chunk_size: int | None = None
+    overlap_context: int = 0
+    model_override: str | None = None
 
 
 @dataclass(frozen=True)
@@ -218,6 +225,58 @@ def _folders(context: BackendContext) -> tuple[str, ...]:
     return tuple(str(p) for p in (context.data_dir, context.artifacts_dir, context.temp_dir))
 
 
+def _validate_job(job: TranslationJob) -> None:
+    """Validate task-mode and per-job override options before opening a back end."""
+    try:
+        mode = validate_task_mode(job.task_mode)
+        if mode == "transform":
+            validate_system_prompt(job.system_prompt)
+        if job.chunk_size is not None and (
+            isinstance(job.chunk_size, bool)
+            or not isinstance(job.chunk_size, int)
+            or job.chunk_size < 1
+        ):
+            raise EngineError(
+                ErrorKind.INVALID_CONFIG,
+                "chunk_size must be a whole number of at least 1",
+                field_errors={"chunk_size": "must be a whole number of at least 1"},
+            )
+        if (
+            isinstance(job.overlap_context, bool)
+            or not isinstance(job.overlap_context, int)
+            or not 0 <= job.overlap_context <= MAX_OVERLAP_CONTEXT
+        ):
+            raise EngineError(
+                ErrorKind.INVALID_CONFIG,
+                f"overlap_context must be a whole number from 0 to {MAX_OVERLAP_CONTEXT}",
+                field_errors={
+                    "overlap_context": f"must be a whole number from 0 to {MAX_OVERLAP_CONTEXT}"
+                },
+            )
+        if job.model_override is not None:
+            if not isinstance(job.model_override, str):
+                raise EngineError(
+                    ErrorKind.INVALID_CONFIG,
+                    "model_override must be text",
+                    field_errors={"model_override": "must be text"},
+                )
+            if any(ord(ch) < 32 or ch == "\x7f" for ch in job.model_override):
+                raise EngineError(
+                    ErrorKind.INVALID_CONFIG,
+                    "model_override contains unsupported characters",
+                    field_errors={"model_override": "contains unsupported characters"},
+                )
+            if job.model_override.strip():
+                clean_model_override(job.model_override)
+    except TranslationProviderError as error:
+        raise EngineError(
+            error_kind(error),
+            error.message,
+            field_errors=getattr(error, "field_errors", None),
+            reason=getattr(error, "reason", None),
+        ) from error
+
+
 @dataclass(eq=False)
 class _Opened:
     opened: OpenedBackend
@@ -346,6 +405,7 @@ class TranslationEngine:
         events: EngineEvents | None = None,
         context: BackendContext | None = None,
     ) -> TranslationOutcome:
+        _validate_job(job)
         try:
             entry = self._open(connection, context)
         except TranslationProviderError as error:
@@ -419,6 +479,7 @@ class TranslationEngine:
     ) -> TranslationOutcome:
         """Walk the ordered list. Fail over only on the four failover kinds, carrying the
         checkpoints and the spend forward; a pinned connection is tried alone."""
+        _validate_job(job)
         events = events or EngineEvents()
         if pinned is not None:
             chosen = next((c for c in connections if c.id == pinned), None)
@@ -502,10 +563,17 @@ class TranslationEngine:
         self, job: TranslationJob, connection: Connection, entry: _Opened, events: EngineEvents
     ) -> TranslationOutcome:
         opened = entry.opened
+        effective_model = opened.model
+        config = opened.config.for_operation(job.session_id)
 
         def shaped(text: str) -> str:
             """The text as the caller receives it: the marks the target needs are part of it."""
-            if job.add_rtl_marks and job.target.rtl and text.strip():
+            if (
+                job.task_mode == "translate"
+                and job.add_rtl_marks
+                and job.target.rtl
+                and text.strip()
+            ):
                 return add_rtl_markers(text)
             return text
 
@@ -550,7 +618,7 @@ class TranslationEngine:
                 meter.tokens,
                 meter.cost,
                 connection.id,
-                result.model_used or opened.model,
+                result.model_used or effective_model,
             )
             produced.append(checkpoint)
             if events.on_checkpoint is not None:
@@ -590,7 +658,7 @@ class TranslationEngine:
                 reason=reason,
                 connection_id=connection.id,
                 backend=connection.backend_type,
-                model=opened.model,
+                model=effective_model,
                 retry_after=retry_after,
                 tokens=meter.tokens,
                 cost=meter.cost,
@@ -600,13 +668,49 @@ class TranslationEngine:
                 reserved=meter.reserved,
             )
 
+        if job.model_override is not None and job.model_override.strip():
+            backend = self._registry.get(connection.backend_type)
+            require_pricing = job.budget is not None
+            try:
+                override = await backend.resolve_model_override(
+                    connection, opened, job.model_override, require_pricing=require_pricing
+                )
+            except TranslationProviderError as error:
+                raise fail(
+                    error_kind(error),
+                    error.message,
+                    retry_after=error.retry_after,
+                    reason=getattr(error, "reason", None),
+                    field_errors=getattr(error, "field_errors", None),
+                ) from error
+            effective_model = override.model
+            if override.changed:
+                if require_pricing and not override.pricing_known:
+                    raise fail(
+                        ErrorKind.INVALID_CONFIG,
+                        f"Cannot override model to {effective_model!r}: pricing is unknown "
+                        "while a spend cap is active",
+                        reason="unknown_model_pricing",
+                        field_errors={"model_override": "pricing is unknown for this model"},
+                    )
+                config = config.model_copy(update={"model": effective_model})
+                if override.price_input is not None and override.price_output is not None:
+                    config._price_override = (override.price_input, override.price_output)
+                if override.output_ceiling is not None:
+                    config._output_ceiling_override = override.output_ceiling
+                config._require_known_price = require_pricing
+
         translations: dict[int, str] = {}
         summary = ""
         if remaining:
             processor = BatchProcessor(
                 opened.provider, opened.settings, entry.resolver, meter=meter
             )
-            config = opened.config.for_operation(job.session_id)
+            context_lines = (
+                [{"index": str(line.position), "content": line.text} for line in job.lines]
+                if job.task_mode == "transform" and job.overlap_context > 0
+                else None
+            )
             try:
                 result = await processor.process_all_batches(
                     lines=[
@@ -623,6 +727,11 @@ class TranslationEngine:
                     target=job.target,
                     media=job.media,
                     on_root_result=on_root,
+                    task_mode=job.task_mode,
+                    system_prompt=job.system_prompt,
+                    chunk_size=job.chunk_size,
+                    overlap_context=job.overlap_context,
+                    context_lines=context_lines,
                 )
             except asyncio.CancelledError:
                 raise
@@ -687,7 +796,7 @@ class TranslationEngine:
             missing=missing,
             backend=connection.backend_type,
             connection_id=connection.id,
-            model=opened.model,
+            model=effective_model,
             tokens=meter.tokens,
             cost=meter.cost,
             summary=summary,

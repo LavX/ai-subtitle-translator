@@ -7,6 +7,7 @@ temperature that is dropped when a model refuses one, and how JSON mode is asked
 presets live here, so nothing they change reaches the Gemini back end on the shared client.
 """
 
+import ipaddress
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ from subtitle_translator.backends.models_dev import (
     choices_for_provider,
     enrich_live_models,
     fetch_models_dev,
+    lookup_model_pricing,
 )
 from subtitle_translator.backends.openai_compat import OpenAICompatProvider
 from subtitle_translator.core.backends import (
@@ -28,9 +30,11 @@ from subtitle_translator.core.backends import (
     Choice,
     Connection,
     FieldType,
+    ModelOverride,
     OpenedBackend,
     SettingField,
     Validation,
+    clean_model_override,
     request_timeout_of,
 )
 from subtitle_translator.core.errors import (
@@ -230,6 +234,23 @@ PRESETS = {
 DEFAULT_PRESET = "custom"
 DEFAULT_BATCH_SIZE = 100
 DEFAULT_MAX_TOKENS = 8000
+_LOCAL_PRESETS = frozenset({"lmstudio", "ollama", "llamacpp", "vllm"})
+
+
+def _is_local_base_url(url: str) -> bool:
+    """True when url points at loopback, a private LAN address, or a local container host."""
+    host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return True
+    if "." not in host and ":" not in host:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_private or address.is_link_local
 
 
 def _base_url(value: Any) -> tuple[str, str | None]:
@@ -557,6 +578,64 @@ class OpenAICompatibleBackendType(BackendType):
             config,
             settings["model"],
             settings["batch_size"],
+        )
+
+    async def resolve_model_override(
+        self,
+        connection: Connection,
+        opened: OpenedBackend,
+        model_override: str,
+        *,
+        require_pricing: bool,
+    ) -> ModelOverride:
+        normalized = clean_model_override(model_override, provider=self.type_id)
+        if normalized == opened.model:
+            return ModelOverride(model=normalized, changed=False, pricing_known=True)
+        preset = PRESETS.get(
+            str(connection.settings.get("preset") or DEFAULT_PRESET), PRESETS[DEFAULT_PRESET]
+        )
+        if preset.models_dev_id is not None:
+            inp, outp, out_limit = await lookup_model_pricing(
+                preset.models_dev_id, normalized, self._transport, self._clock
+            )
+            if inp is not None and outp is not None:
+                return ModelOverride(
+                    model=normalized,
+                    changed=True,
+                    price_input=inp,
+                    price_output=outp,
+                    output_ceiling=out_limit,
+                    pricing_known=True,
+                )
+            return ModelOverride(
+                model=normalized,
+                changed=True,
+                price_input=0.0,
+                price_output=0.0,
+                pricing_known=False,
+            )
+        base_url = str(connection.settings.get("base_url") or preset.base_url).strip()
+        price_in = float(getattr(opened.provider, "price_input", 0.0) or 0.0)
+        price_out = float(getattr(opened.provider, "price_output", 0.0) or 0.0)
+        if (
+            preset.id in _LOCAL_PRESETS
+            and price_in == 0.0
+            and price_out == 0.0
+            and _is_local_base_url(base_url)
+        ):
+            return ModelOverride(
+                model=normalized,
+                changed=True,
+                price_input=0.0,
+                price_output=0.0,
+                pricing_known=True,
+            )
+        return ModelOverride(
+            model=normalized,
+            changed=True,
+            price_input=0.0,
+            price_output=0.0,
+            pricing_known=False,
         )
 
     async def options(self, field, settings, secrets, context) -> list[Choice]:
