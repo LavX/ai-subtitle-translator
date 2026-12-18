@@ -8,6 +8,7 @@ presets live here, so nothing they change reaches the Gemini back end on the sha
 """
 
 import ipaddress
+import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -241,18 +242,18 @@ _LOCAL_IP_NETWORKS = (
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("fc00::/7"),
 )
+_DNS_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z", re.ASCII)
 
 
 def _is_local_base_url(url: str) -> bool:
     """True only when url is a valid http(s) endpoint on RFC 6761 localhost, loopback, link-local,
     RFC 1918, or RFC 4193 ULA space."""
-    if not isinstance(url, str):
+    if not isinstance(url, str) or not url:
         return False
-    text = url.strip()
-    if not text or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url):
         return False
     try:
-        parts = urlsplit(text)
+        parts = urlsplit(url)
         port = parts.port
     except ValueError:
         return False
@@ -262,15 +263,21 @@ def _is_local_base_url(url: str) -> bool:
         return False
     if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
         return False
-    host = parts.hostname.strip().lower().rstrip(".")
+    raw_host = parts.hostname.lower()
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
     if not host:
         return False
-    if host == "localhost" or (
-        host.endswith(".localhost") and len(host) > len(".localhost") and not host.startswith(".")
-    ):
+    if host == "localhost":
         return True
+    if host.endswith(".localhost"):
+        labels = host.split(".")
+        if "" in labels or len(host) > 253:
+            return False
+        return all(_DNS_LABEL_RE.match(label) is not None for label in labels)
+    if raw_host.endswith("."):
+        return False
     try:
-        address = ipaddress.ip_address(host)
+        address = ipaddress.ip_address(raw_host)
     except ValueError:
         return False
     mapped = getattr(address, "ipv4_mapped", None)
@@ -647,7 +654,8 @@ class OpenAICompatibleBackendType(BackendType):
                 price_output=0.0,
                 pricing_known=False,
             )
-        base_url = str(connection.settings.get("base_url") or preset.base_url).strip()
+        raw_base_url = connection.settings.get("base_url")
+        base_url = preset.base_url if raw_base_url in (None, "") else raw_base_url
         price_in = float(getattr(opened.provider, "price_input", 0.0) or 0.0)
         price_out = float(getattr(opened.provider, "price_output", 0.0) or 0.0)
         if (
@@ -689,7 +697,8 @@ class OpenAICompatibleBackendType(BackendType):
             if inp is not None and outp is not None:
                 return inp, outp
             return None
-        base_url = str(settings.get("base_url") or preset.base_url).strip()
+        raw_base_url = settings.get("base_url")
+        base_url = preset.base_url if raw_base_url in (None, "") else raw_base_url
         if (
             preset.id in _LOCAL_PRESETS
             and default_price_input == 0.0
