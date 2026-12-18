@@ -280,6 +280,29 @@ class BackendType(ABC):
     ) -> list[Choice]:
         return []
 
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, Any],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        """Resolve per-million-token USD pricing for ``model`` without using secrets.
+
+        Returns ``(input_per_million, output_per_million)`` or ``None`` when unknown.
+        """
+        choices = await self.options("model", settings, {}, context)
+        for choice in choices:
+            if (
+                choice.value == model
+                and choice.prompt_price is not None
+                and choice.completion_price is not None
+            ):
+                return float(choice.prompt_price), float(choice.completion_price)
+        return None
+
     async def test(
         self,
         connection: Connection,

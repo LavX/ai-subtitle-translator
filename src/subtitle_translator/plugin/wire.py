@@ -130,6 +130,51 @@ def read_budget(value: Any, field: str = "budget") -> float | None:
     return float(value)
 
 
+def read_pricing_request(
+    backend_type: Any,
+    model: Any,
+    settings: Any,
+    default_price_input_per_million: Any = 0.0,
+    default_price_output_per_million: Any = 0.0,
+) -> tuple[str, str, dict[str, Any], float, float]:
+    raw_backend = _text(backend_type, "backend_type", limit=64)
+    cleaned_backend = raw_backend.strip().lower()
+    if not cleaned_backend:
+        raise WireError("backend_type", "must not be empty")
+    raw_model = _text(model, "model", required=False, limit=MAX_MODEL_OVERRIDE_CHARS)
+    if raw_model is not None and any(ord(ch) < 32 or ch == "\x7f" for ch in raw_model):
+        raise WireError("model", "contains unsupported characters")
+    cleaned_model = raw_model.strip() if raw_model is not None else ""
+    cleaned_settings = dict(_mapping(settings or {}, "settings"))
+    default_in = read_budget(default_price_input_per_million, "default_price_input_per_million")
+    default_out = read_budget(default_price_output_per_million, "default_price_output_per_million")
+    return (
+        cleaned_backend,
+        cleaned_model,
+        cleaned_settings,
+        0.0 if default_in is None else default_in,
+        0.0 if default_out is None else default_out,
+    )
+
+
+def write_model_pricing(price_input: Any, price_output: Any) -> dict[str, float] | None:
+    if (
+        isinstance(price_input, bool)
+        or isinstance(price_output, bool)
+        or not isinstance(price_input, (int, float))
+        or not isinstance(price_output, (int, float))
+    ):
+        return None
+    inp = float(price_input)
+    outp = float(price_output)
+    if not (math.isfinite(inp) and math.isfinite(outp)) or inp < 0.0 or outp < 0.0:
+        return None
+    return {
+        "price_input_per_million": inp,
+        "price_output_per_million": outp,
+    }
+
+
 def read_job(request: Any) -> tuple[TranslationJob, Connection, CoreSettings]:
     request = _mapping(request, "request")
     lines = read_lines(request.get("lines"))

@@ -58,6 +58,7 @@ _PROVIDER_KEYS = (
     "data_collection",
 )
 SERVICE_TIERS = ("default", "flex", "priority")
+_PRICING_SUFFIXES = frozenset({"nitro", "floor", "online", "exacto", "extended"})
 
 
 def resolve_model(model: str) -> str:
@@ -362,6 +363,38 @@ class OpenRouterBackendType(BackendType):
             )
             return ModelOverride(model=normalized, changed=True, pricing_known=known)
         return ModelOverride(model=normalized, changed=True, pricing_known=False)
+
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, Any],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        normalized = resolve_model(model)
+        base_id = normalized
+        if ":" in normalized:
+            stem, suffix = normalized.rsplit(":", 1)
+            if suffix in _PRICING_SUFFIXES:
+                base_id = stem
+        if model.endswith(":free") or normalized.endswith(":free") or base_id.endswith(":free"):
+            return 0.0, 0.0
+        match_ids: list[str] = []
+        for candidate in (model, normalized, base_id):
+            if candidate and candidate not in match_ids:
+                match_ids.append(candidate)
+        choices = await self.options("model", settings, {}, context)
+        by_id = {
+            choice.value: (float(choice.prompt_price), float(choice.completion_price))
+            for choice in choices
+            if choice.prompt_price is not None and choice.completion_price is not None
+        }
+        for candidate in match_ids:
+            if candidate in by_id:
+                return by_id[candidate]
+        return None
 
     async def options(self, field, settings, secrets, context) -> list[Choice]:
         if field != "model":

@@ -500,6 +500,18 @@ class _HarnessBackendType(BackendType):
             pricing_known=True,
         )
 
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, Any],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        # CLI harnesses are subscription or local-shim backed and never carry per-token billing.
+        return 0.0, 0.0
+
     async def options(
         self,
         field: str,

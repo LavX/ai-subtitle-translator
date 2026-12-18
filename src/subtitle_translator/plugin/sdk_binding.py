@@ -185,6 +185,27 @@ class _Plugin(TranslatorPlugin):
         except ContractError as error:
             raise _sdk_error(error) from None
 
+    async def resolve_model_pricing(
+        self,
+        backend_type: str,
+        model: str,
+        settings: dict,
+        default_price_input_per_million: float = 0.0,
+        default_price_output_per_million: float = 0.0,
+        ctx: PluginContext | None = None,
+    ) -> dict[str, float] | None:
+        try:
+            return await self._contract.resolve_model_pricing(
+                backend_type,
+                model,
+                settings,
+                default_price_input_per_million,
+                default_price_output_per_million,
+                _context(ctx),
+            )
+        except ContractError as error:
+            raise _sdk_error(error) from None
+
     async def test(
         self, config: dict, secrets: dict, ctx: PluginContext | None = None
     ) -> dict:

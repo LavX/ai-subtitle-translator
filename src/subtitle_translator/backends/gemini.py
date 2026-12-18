@@ -469,6 +469,25 @@ class GeminiBackendType(BackendType):
             pricing_known=False,
         )
 
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, object],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        normalized = resolve_model(model)
+        if not normalized:
+            return None
+        inp, outp, _ = await lookup_model_pricing(
+            "google", normalized, self._transport, self._clock
+        )
+        if inp is not None and outp is not None:
+            return inp, outp
+        return None
+
     async def test(
         self,
         connection: Connection,

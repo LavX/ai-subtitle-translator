@@ -738,6 +738,22 @@ class AnthropicBackendType(BackendType):
             pricing_known=False,
         )
 
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, Any],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        inp, outp, _ = await lookup_model_pricing(
+            "anthropic", model, self._transport, self._clock
+        )
+        if inp is not None and outp is not None:
+            return inp, outp
+        return None
+
     async def options(
         self,
         field: str,

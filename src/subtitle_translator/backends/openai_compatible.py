@@ -638,6 +638,34 @@ class OpenAICompatibleBackendType(BackendType):
             pricing_known=False,
         )
 
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, Any],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        preset_key = str(settings.get("preset") or DEFAULT_PRESET).strip().lower()
+        preset = PRESETS.get(preset_key, PRESETS[DEFAULT_PRESET])
+        if preset.models_dev_id is not None:
+            inp, outp, _ = await lookup_model_pricing(
+                preset.models_dev_id, model, self._transport, self._clock
+            )
+            if inp is not None and outp is not None:
+                return inp, outp
+            return None
+        base_url = str(settings.get("base_url") or preset.base_url).strip()
+        if (
+            preset.id in _LOCAL_PRESETS
+            and default_price_input == 0.0
+            and default_price_output == 0.0
+            and _is_local_base_url(base_url)
+        ):
+            return 0.0, 0.0
+        return None
+
     async def options(self, field, settings, secrets, context) -> list[Choice]:
         """The models the server lists, or the models.dev catalog for cloud presets."""
         if field != "model":
