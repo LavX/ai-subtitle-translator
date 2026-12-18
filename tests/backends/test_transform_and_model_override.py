@@ -691,6 +691,20 @@ async def test_gemini_and_openai_compatible_and_harness_model_overrides():
         )
     assert caught.value.reason == "unknown_model_pricing"
 
+    # Unverified single-label and DNS-suffix hosts also fail closed under budget.
+    for unverified_url in ("http://ollama:11434/v1", "http://foo.local:11434/v1", "http://foo.internal:11434/v1"):
+        ollama_unverified = Connection(
+            "ol-unverified",
+            "openai_compatible",
+            settings={"preset": "ollama", "base_url": unverified_url, "model": "m1"},
+        )
+        with pytest.raises(EngineError) as caught:
+            await oai_engine.attempt(
+                TranslationJob(source=ENGLISH, target=ENGLISH, lines=[Line(0, "Hi")], model_override="m2", budget=1.0),
+                ollama_unverified,
+            )
+        assert caught.value.reason == "unknown_model_pricing"
+
     ollama_priced = Connection(
         "ol-priced",
         "openai_compatible",

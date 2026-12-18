@@ -238,18 +238,25 @@ _LOCAL_PRESETS = frozenset({"lmstudio", "ollama", "llamacpp", "vllm"})
 
 
 def _is_local_base_url(url: str) -> bool:
-    """True when url points at loopback, a private LAN address, or a local container host."""
-    host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    """True only when url points at RFC 6761 localhost or a loopback, private, or link-local IP."""
+    try:
+        raw_host = urlsplit(url).hostname
+    except ValueError:
+        return False
+    host = (raw_host or "").strip().lower().rstrip(".")
     if not host:
         return False
-    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
-        return True
-    if "." not in host and ":" not in host:
+    if host == "localhost" or (
+        host.endswith(".localhost") and len(host) > len(".localhost") and not host.startswith(".")
+    ):
         return True
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
     return address.is_loopback or address.is_private or address.is_link_local
 
 

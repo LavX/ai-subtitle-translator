@@ -70,12 +70,55 @@ async def test_openai_compatible_local_presets_zero_only_when_defaults_zero(pres
 
 
 @pytest.mark.asyncio
-async def test_openai_compatible_local_preset_rejects_public_remote_url_as_free():
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://127.0.0.1:11434/v1",
+        "http://[::1]:11434/v1",
+        "http://localhost:11434/v1",
+        "http://foo.localhost:11434/v1",
+        "http://192.168.1.5:11434/v1",
+        "http://10.0.0.8:11434/v1",
+        "http://169.254.1.10:11434/v1",
+        "http://[fe80::1]:11434/v1",
+    ],
+)
+async def test_openai_compatible_local_preset_accepts_verified_local_hosts(base_url: str):
     contract = _make_contract_with_transport("openai_compatible", _no_network_transport)
     result = await contract.resolve_model_pricing(
         "openai_compatible",
         "llama3.2",
-        {"preset": "ollama", "base_url": "https://paid-ollama.example.com/v1"},
+        {"preset": "ollama", "base_url": base_url},
+        0.0,
+        0.0,
+    )
+    assert result == {"price_input_per_million": 0.0, "price_output_per_million": 0.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://ollama:11434/v1",
+        "http://myhost:11434/v1",
+        "http://foo.local:11434/v1",
+        "http://foo.lan:11434/v1",
+        "http://foo.internal:11434/v1",
+        "http://.localhost:11434/v1",
+        "http://localhost.example.com:11434/v1",
+        "https://api.example.com/v1",
+        "https://paid-ollama.example.com/v1",
+        "http://8.8.8.8:11434/v1",
+        "http://[::ffff:8.8.8.8]:11434/v1",
+        "http://[::1/v1",
+    ],
+)
+async def test_openai_compatible_local_preset_rejects_unverified_or_remote_hosts(base_url: str):
+    contract = _make_contract_with_transport("openai_compatible", _no_network_transport)
+    result = await contract.resolve_model_pricing(
+        "openai_compatible",
+        "llama3.2",
+        {"preset": "ollama", "base_url": base_url},
         0.0,
         0.0,
     )
