@@ -235,15 +235,34 @@ DEFAULT_PRESET = "custom"
 DEFAULT_BATCH_SIZE = 100
 DEFAULT_MAX_TOKENS = 8000
 _LOCAL_PRESETS = frozenset({"lmstudio", "ollama", "llamacpp", "vllm"})
+_LOCAL_IP_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
 
 
 def _is_local_base_url(url: str) -> bool:
-    """True only when url points at RFC 6761 localhost or a loopback, private, or link-local IP."""
+    """True only when url is a valid http(s) endpoint on RFC 6761 localhost, loopback, link-local,
+    RFC 1918, or RFC 4193 ULA space."""
+    if not isinstance(url, str):
+        return False
+    text = url.strip()
+    if not text or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return False
     try:
-        raw_host = urlsplit(url).hostname
+        parts = urlsplit(text)
+        port = parts.port
     except ValueError:
         return False
-    host = (raw_host or "").strip().lower().rstrip(".")
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        return False
+    host = parts.hostname.strip().lower().rstrip(".")
     if not host:
         return False
     if host == "localhost" or (
@@ -257,7 +276,11 @@ def _is_local_base_url(url: str) -> bool:
     mapped = getattr(address, "ipv4_mapped", None)
     if mapped is not None:
         address = mapped
-    return address.is_loopback or address.is_private or address.is_link_local
+    return (
+        address.is_loopback
+        or address.is_link_local
+        or any(address in network for network in _LOCAL_IP_NETWORKS)
+    )
 
 
 def _base_url(value: Any) -> tuple[str, str | None]:
@@ -423,7 +446,10 @@ class OpenAICompatibleBackendType(BackendType):
                 required=True,
                 destination=True,
                 help="Inside a container, localhost is the container itself: for a server on your "
-                "machine use its LAN address or host.docker.internal.",
+                "machine use its LAN address or host.docker.internal. Under a spend cap, local "
+                "presets reached via Docker Compose or LAN hostnames require localhost or an "
+                "explicit local IP literal for automatic zero-cost model overrides; otherwise "
+                "use the configured model with explicit prices.",
             ),
             SettingField(
                 "api_key",

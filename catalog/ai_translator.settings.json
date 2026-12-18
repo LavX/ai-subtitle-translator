@@ -724,7 +724,7 @@
           "required": true,
           "secret": false,
           "destination": true,
-          "help": "Inside a container, localhost is the container itself: for a server on your machine use its LAN address or host.docker.internal.",
+          "help": "Inside a container, localhost is the container itself: for a server on your machine use its LAN address or host.docker.internal. Under a spend cap, local presets reached via Docker Compose or LAN hostnames require localhost or an explicit local IP literal for automatic zero-cost model overrides; otherwise use the configured model with explicit prices.",
           "help_url": null,
           "choices": [],
           "min": null,

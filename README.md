@@ -462,7 +462,9 @@ The table lists application defaults. For manual runs, most settings load from e
 | `JOB_RETENTION_HOURS` | `24` | Hours to keep completed/failed jobs before cleanup |
 
 Inside a container `localhost` is the container itself, so an OpenAI-compatible server on the
-host takes the host's LAN address or `host.docker.internal`.
+host takes the host's LAN address or `host.docker.internal`. Under a spend cap, local presets
+reached via Docker Compose or LAN hostnames require `localhost` or an explicit local IP literal
+for automatic zero-cost model overrides; otherwise use the configured model with explicit prices.
 
 Requests that carry their own OpenRouter key (the Bazarr+ 2.7 integration and the web GUI) run only
 on that key. Other requests use the back ends in `BACKEND_ORDER`; when one is rate limited, out of
