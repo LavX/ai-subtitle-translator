@@ -1,10 +1,12 @@
 """Tests for the generic resolve_model_pricing translator plugin operation."""
 
+from types import SimpleNamespace
+
 import httpx
 import pytest
 from bazarr_plugin_sdk import PluginError
 
-from subtitle_translator.core.backends import BackendRegistry, Choice, RegisteredBackend
+from subtitle_translator.core.backends import BackendRegistry, Choice, Connection, RegisteredBackend
 from subtitle_translator.plugin.contract import ContractError, TranslatorContract
 from subtitle_translator.plugin.scope import PluginScope
 from subtitle_translator.plugin.sdk_binding import BuiltinTranslatorPlugin
@@ -162,6 +164,38 @@ async def test_openai_compatible_local_preset_rejects_unverified_or_remote_hosts
         0.0,
     )
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_local_preset_rejects_del_and_c1_control_characters():
+    contract = _make_contract_with_transport("openai_compatible", _no_network_transport)
+    backend = contract.registry.get("openai_compatible")
+    opened = SimpleNamespace(
+        model="base-model",
+        provider=SimpleNamespace(price_input=0.0, price_output=0.0),
+    )
+    for codepoint in range(0x7F, 0xA0):
+        base_url = f"http://localhost/v1{chr(codepoint)}"
+        assert (
+            await contract.resolve_model_pricing(
+                "openai_compatible",
+                "llama3.2",
+                {"preset": "ollama", "base_url": base_url},
+                0.0,
+                0.0,
+            )
+            is None
+        ), f"pricing accepted U+{codepoint:04X}"
+        conn = Connection(
+            "ol",
+            "openai_compatible",
+            settings={"preset": "ollama", "base_url": base_url, "model": "base-model"},
+            secrets={},
+        )
+        override = await backend.resolve_model_override(
+            conn, opened, "llama3.2", require_pricing=True
+        )
+        assert override.pricing_known is False, f"override accepted U+{codepoint:04X}"
 
 
 @pytest.mark.asyncio

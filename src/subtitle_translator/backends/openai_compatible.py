@@ -250,7 +250,7 @@ def _is_local_base_url(url: str) -> bool:
     RFC 1918, or RFC 4193 ULA space."""
     if not isinstance(url, str) or not url:
         return False
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url):
+    if any(ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in url):
         return False
     try:
         parts = urlsplit(url)
