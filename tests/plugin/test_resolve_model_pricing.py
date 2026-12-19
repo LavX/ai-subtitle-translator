@@ -4,14 +4,17 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from bazarr_plugin_sdk import PluginError
 
-from subtitle_translator.core.backends import BackendRegistry, Choice, Connection, RegisteredBackend
-from subtitle_translator.plugin.contract import ContractError, TranslatorContract
-from subtitle_translator.plugin.scope import PluginScope
-from subtitle_translator.plugin.sdk_binding import BuiltinTranslatorPlugin
-from subtitle_translator.plugin.wire import read_pricing_request, write_model_pricing
-from tests.core.engine_fakes import ScriptedBackend, ScriptedProvider
+pytest.importorskip("bazarr_plugin_sdk")
+
+from bazarr_plugin_sdk import PluginError  # noqa: E402
+
+from subtitle_translator.core.backends import BackendRegistry, Choice, Connection, RegisteredBackend  # noqa: E402
+from subtitle_translator.plugin.contract import ContractError, TranslatorContract  # noqa: E402
+from subtitle_translator.plugin.scope import PluginScope  # noqa: E402
+from subtitle_translator.plugin.sdk_binding import BuiltinTranslatorPlugin  # noqa: E402
+from subtitle_translator.plugin.wire import read_pricing_request, write_model_pricing  # noqa: E402
+from tests.core.engine_fakes import ScriptedBackend, ScriptedProvider  # noqa: E402
 
 
 def _no_network_transport(request: httpx.Request) -> httpx.Response:
