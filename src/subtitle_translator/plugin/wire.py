@@ -13,7 +13,14 @@ from subtitle_translator.core.backends import Connection
 from subtitle_translator.core.checkpoints import Checkpoint
 from subtitle_translator.core.context import Language, MediaContext
 from subtitle_translator.core.engine import EngineError, Line, TranslationJob, TranslationOutcome
-from subtitle_translator.core.models import MAX_LINE_CHARS
+from subtitle_translator.core.models import (
+    MAX_LINE_CHARS,
+    MAX_MODEL_OVERRIDE_CHARS,
+    MAX_OVERLAP_CONTEXT,
+    MAX_SYSTEM_PROMPT_CHARS,
+    TaskMode,
+    _sanitize_text,
+)
 from subtitle_translator.core.settings import CoreSettings
 from subtitle_translator.core.usage import Usage
 
@@ -123,6 +130,51 @@ def read_budget(value: Any, field: str = "budget") -> float | None:
     return float(value)
 
 
+def read_pricing_request(
+    backend_type: Any,
+    model: Any,
+    settings: Any,
+    default_price_input_per_million: Any = 0.0,
+    default_price_output_per_million: Any = 0.0,
+) -> tuple[str, str, dict[str, Any], float, float]:
+    raw_backend = _text(backend_type, "backend_type", limit=64)
+    cleaned_backend = raw_backend.strip().lower()
+    if not cleaned_backend:
+        raise WireError("backend_type", "must not be empty")
+    raw_model = _text(model, "model", required=False, limit=MAX_MODEL_OVERRIDE_CHARS)
+    if raw_model is not None and any(ord(ch) < 32 or ch == "\x7f" for ch in raw_model):
+        raise WireError("model", "contains unsupported characters")
+    cleaned_model = raw_model.strip() if raw_model is not None else ""
+    cleaned_settings = dict(_mapping(settings or {}, "settings"))
+    default_in = read_budget(default_price_input_per_million, "default_price_input_per_million")
+    default_out = read_budget(default_price_output_per_million, "default_price_output_per_million")
+    return (
+        cleaned_backend,
+        cleaned_model,
+        cleaned_settings,
+        0.0 if default_in is None else default_in,
+        0.0 if default_out is None else default_out,
+    )
+
+
+def write_model_pricing(price_input: Any, price_output: Any) -> dict[str, float] | None:
+    if (
+        isinstance(price_input, bool)
+        or isinstance(price_output, bool)
+        or not isinstance(price_input, (int, float))
+        or not isinstance(price_output, (int, float))
+    ):
+        return None
+    inp = float(price_input)
+    outp = float(price_output)
+    if not (math.isfinite(inp) and math.isfinite(outp)) or inp < 0.0 or outp < 0.0:
+        return None
+    return {
+        "price_input_per_million": inp,
+        "price_output_per_million": outp,
+    }
+
+
 def read_job(request: Any) -> tuple[TranslationJob, Connection, CoreSettings]:
     request = _mapping(request, "request")
     lines = read_lines(request.get("lines"))
@@ -136,6 +188,65 @@ def read_job(request: Any) -> tuple[TranslationJob, Connection, CoreSettings]:
         except ValueError as error:
             raise WireError(f"checkpoints[{index}]", str(error)) from None
     budget = read_budget(request.get("budget"))
+    raw_mode = request.get("task_mode")
+    if raw_mode is None:
+        task_mode: TaskMode = "translate"
+    elif raw_mode == "translate":
+        task_mode = "translate"
+    elif raw_mode == "transform":
+        task_mode = "transform"
+    else:
+        raise WireError("task_mode", "must be 'translate' or 'transform'")
+
+    system_prompt = _text(
+        request.get("system_prompt"),
+        "system_prompt",
+        required=False,
+        limit=MAX_SYSTEM_PROMPT_CHARS,
+    )
+    if task_mode == "transform" and (
+        system_prompt is None or not _sanitize_text(system_prompt).strip()
+    ):
+        raise WireError("system_prompt", "is required when task_mode is 'transform'")
+
+    raw_chunk = request.get("chunk_size")
+    if raw_chunk is None:
+        chunk_size = None
+    elif (
+        isinstance(raw_chunk, bool)
+        or not isinstance(raw_chunk, int)
+        or not 1 <= raw_chunk <= MAX_LINES
+    ):
+        raise WireError("chunk_size", f"must be a whole number from 1 to {MAX_LINES}")
+    else:
+        chunk_size = raw_chunk
+
+    raw_overlap = request.get("overlap_context")
+    if raw_overlap is None:
+        overlap_context = 0
+    elif (
+        isinstance(raw_overlap, bool)
+        or not isinstance(raw_overlap, int)
+        or not 0 <= raw_overlap <= MAX_OVERLAP_CONTEXT
+    ):
+        raise WireError(
+            "overlap_context", f"must be a whole number from 0 to {MAX_OVERLAP_CONTEXT}"
+        )
+    else:
+        overlap_context = raw_overlap
+
+    raw_override = _text(
+        request.get("model_override"),
+        "model_override",
+        required=False,
+        limit=MAX_MODEL_OVERRIDE_CHARS,
+    )
+    if raw_override is not None and any(ord(ch) < 32 or ch == "\x7f" for ch in raw_override):
+        raise WireError("model_override", "contains unsupported characters")
+    model_override = raw_override.strip() if raw_override is not None else None
+    if model_override == "":
+        model_override = None
+
     job = TranslationJob(
         source=read_language(request.get("source"), "source"),
         target=read_language(request.get("target"), "target"),
@@ -145,6 +256,11 @@ def read_job(request: Any) -> tuple[TranslationJob, Connection, CoreSettings]:
         budget=budget,
         add_rtl_marks=False,
         session_id=_text(request.get("job_id"), "job_id", required=False, limit=128),
+        task_mode=task_mode,
+        system_prompt=system_prompt,
+        chunk_size=chunk_size,
+        overlap_context=overlap_context,
+        model_override=model_override,
     )
     config = request.get("config")
     return job, read_connection(config, request.get("secrets")), read_engine_settings(config)

@@ -1,7 +1,7 @@
 """Abstract base class for translation providers."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Optional
 
 from subtitle_translator.core.context import Language, MediaContext
@@ -18,7 +18,7 @@ from subtitle_translator.core.errors import (  # noqa: F401  (re-exported for ex
 )
 
 if TYPE_CHECKING:
-    from subtitle_translator.core.models import TranslationConfig
+    from subtitle_translator.core.models import TaskMode, TranslationConfig
 
 
 @dataclass
@@ -51,6 +51,10 @@ class TranslationBatch:
     source: "Language | None" = None
     target: "Language | None" = None
     media: "MediaContext | None" = None
+    task_mode: "TaskMode" = "translate"
+    system_prompt: str | None = None
+    context_before: list[dict[str, str]] = field(default_factory=list)
+    context_after: list[dict[str, str]] = field(default_factory=list)
 
 
 class TranslationProvider(ABC):
@@ -187,3 +191,45 @@ class TranslationProvider(ABC):
         import json
 
         return json.dumps(lines, ensure_ascii=False)
+
+    def build_batch_system_prompt(self, batch: TranslationBatch) -> str:
+        """Build the system prompt for a batch, preserving translate-mode behavior unchanged."""
+        if batch.task_mode == "translate":
+            return self.build_system_prompt(
+                batch.target_language,
+                batch.source_language,
+                batch.context_title,
+                batch.context_media_type,
+                source=batch.source,
+                target=batch.target,
+                media=batch.media,
+            )
+        from subtitle_translator.core.prompt import (
+            build_transform_system_prompt,
+            validate_task_mode,
+        )
+
+        validate_task_mode(batch.task_mode, provider=self.provider_name)
+        return build_transform_system_prompt(
+            batch.system_prompt,
+            batch.context_title,
+            batch.context_media_type,
+            media=batch.media,
+            provider=self.provider_name,
+        )
+
+    def format_batch_input(self, batch: TranslationBatch) -> str:
+        """Format the user payload for a batch, attaching read-only overlap in transform mode."""
+        if batch.task_mode == "translate":
+            return self.format_input_for_translation(batch.lines)
+        import json
+
+        from subtitle_translator.core.prompt import validate_task_mode
+
+        validate_task_mode(batch.task_mode, provider=self.provider_name)
+        payload = {
+            "context_before": [dict(line) for line in batch.context_before],
+            "lines": [dict(line) for line in batch.lines],
+            "context_after": [dict(line) for line in batch.context_after],
+        }
+        return json.dumps(payload, ensure_ascii=False)

@@ -26,7 +26,7 @@ from subtitle_translator.core.errors import (
     TranslationProviderError,
     error_kind,
 )
-from subtitle_translator.core.models import TranslationConfig
+from subtitle_translator.core.models import MAX_MODEL_OVERRIDE_CHARS, TranslationConfig
 from subtitle_translator.core.provider import TranslationBatch, TranslationProvider
 from subtitle_translator.core.settings import CoreSettings
 from subtitle_translator.core.usage import UsageMeter, call_scope, reserve_request
@@ -169,6 +169,55 @@ class OpenedBackend:
     batch_size: int | None = None
 
 
+@dataclass(frozen=True)
+class ModelOverride:
+    """Resolved per-job model override for an opened connection.
+
+    When changed is True, price_input and price_output carry USD per 1M tokens for back ends
+    that price locally (None leaves provider-managed pricing such as OpenRouter in place),
+    and pricing_known is False whenever catalog lookup could not determine pricing.
+    """
+
+    model: str
+    changed: bool = False
+    price_input: float | None = None
+    price_output: float | None = None
+    output_ceiling: int | None = None
+    pricing_known: bool = True
+
+
+def clean_model_override(value: str, *, provider: str = "unknown") -> str:
+    """Strip and validate a caller-supplied model identifier without changing case."""
+    if not isinstance(value, str):
+        raise InvalidConfigError(
+            "model_override must be text",
+            provider=provider,
+            field_errors={"model_override": "must be text"},
+        )
+    if len(value) > MAX_MODEL_OVERRIDE_CHARS:
+        raise InvalidConfigError(
+            f"model_override is longer than {MAX_MODEL_OVERRIDE_CHARS} characters",
+            provider=provider,
+            field_errors={
+                "model_override": f"is longer than {MAX_MODEL_OVERRIDE_CHARS} characters"
+            },
+        )
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in value):
+        raise InvalidConfigError(
+            "model_override contains unsupported characters",
+            provider=provider,
+            field_errors={"model_override": "contains unsupported characters"},
+        )
+    cleaned = value.strip()
+    if not cleaned:
+        raise InvalidConfigError(
+            "model_override must not be empty",
+            provider=provider,
+            field_errors={"model_override": "must not be empty"},
+        )
+    return cleaned
+
+
 _PROBE = TranslationBatch(
     lines=[{"index": "0", "content": "Hello, how are you?"}],
     source_language="English",
@@ -206,6 +255,22 @@ class BackendType(ABC):
     ) -> OpenedBackend:
         """Build the provider and per-request config for one connection."""
 
+    async def resolve_model_override(
+        self,
+        connection: Connection,
+        opened: OpenedBackend,
+        model_override: str,
+        *,
+        require_pricing: bool,
+    ) -> ModelOverride:
+        """Normalize a per-job model override and resolve its pricing when it differs from the
+        connection's configured model. Back ends that cannot resolve pricing leave
+        pricing_known=False so the engine fails closed whenever a spend cap is active."""
+        normalized = clean_model_override(model_override, provider=self.type_id)
+        if normalized == opened.model:
+            return ModelOverride(model=normalized, changed=False, pricing_known=True)
+        return ModelOverride(model=normalized, changed=True, pricing_known=False)
+
     async def options(
         self,
         field: str,
@@ -214,6 +279,29 @@ class BackendType(ABC):
         context: BackendContext,
     ) -> list[Choice]:
         return []
+
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, Any],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        """Resolve per-million-token USD pricing for ``model`` without using secrets.
+
+        Returns ``(input_per_million, output_per_million)`` or ``None`` when unknown.
+        """
+        choices = await self.options("model", settings, {}, context)
+        for choice in choices:
+            if (
+                choice.value == model
+                and choice.prompt_price is not None
+                and choice.completion_price is not None
+            ):
+                return float(choice.prompt_price), float(choice.completion_price)
+        return None
 
     async def test(
         self,
