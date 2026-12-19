@@ -11,6 +11,11 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 # engine's output guard both read it, so a translation is never accepted by one and
 # rejected by the other.
 MAX_LINE_CHARS = 2000
+MAX_SYSTEM_PROMPT_CHARS = 32_000
+MAX_OVERLAP_CONTEXT = 50
+MAX_MODEL_OVERRIDE_CHARS = 200
+
+TaskMode = Literal["translate", "transform"]
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?\x07")
 _DANGEROUS_CONTROL_CHARS = frozenset(
@@ -139,6 +144,11 @@ class TranslationConfig(BaseModel):
     _usage_meter: Any = PrivateAttr(default=None)
     _max_output_tokens_cap: int | None = PrivateAttr(default=None)
     _minimize_reasoning: bool = PrivateAttr(default=False)
+    # Per-request pricing (USD per 1M input/output tokens) and output ceiling when
+    # model_override resolves a model different from the connection's configured one.
+    _price_override: tuple[float, float] | None = PrivateAttr(default=None)
+    _output_ceiling_override: int | None = PrivateAttr(default=None)
+    _require_known_price: bool = PrivateAttr(default=False)
 
     def for_operation(self, job_id: str | None = None) -> "TranslationConfig":
         """Copy options and bind an opaque internal identity to one operation."""

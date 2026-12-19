@@ -28,6 +28,7 @@ from subtitle_translator.backends.smartfast import (
 )
 from subtitle_translator.core.provider import (
     AuthenticationError,  # noqa: F401  (kept importable from here)
+    InvalidConfigError,
     InvalidResponseError,
     ProviderTimeoutError,
     TranslationBatch,
@@ -455,6 +456,7 @@ class OpenRouterProvider(ChatCompletionsProvider):
         """
         self.settings = settings or CoreSettings()
         self._client: httpx.AsyncClient | None = None
+        self._catalog_transport: httpx.AsyncBaseTransport | None = None
         self._smartfast_router = SmartFastRouter(self.settings)
         self._model_params_cache: dict[str, list[str]] = {}
         self._model_reasoning_cache: dict[str, dict] = {}
@@ -500,6 +502,8 @@ class OpenRouterProvider(ChatCompletionsProvider):
         self._model_price_cache = earlier._model_price_cache
         self._model_params_fetched = earlier._model_params_fetched
         self._model_params_retry_at = earlier._model_params_retry_at
+        if self._catalog_transport is None:
+            self._catalog_transport = earlier._catalog_transport
 
     async def close(self) -> None:
         """Close the HTTP client. The catalog lock is replaced too, because a lock remembers the
@@ -661,12 +665,16 @@ class OpenRouterProvider(ChatCompletionsProvider):
             if self._model_params_fetched or loop.time() < self._model_params_retry_at:
                 return
             try:
-                # Use a plain client without auth: /models is a public endpoint
-                async with httpx.AsyncClient(
-                    base_url=self.settings.openrouter_api_base,
-                    timeout=httpx.Timeout(15.0),
-                    follow_redirects=False,
-                ) as plain_client:
+                # Use a plain client without auth: /models is a public endpoint.
+                # Omit transport when unset so callers wrapping httpx.AsyncClient keep theirs.
+                client_kwargs: dict[str, Any] = {
+                    "base_url": self.settings.openrouter_api_base,
+                    "timeout": httpx.Timeout(15.0),
+                    "follow_redirects": False,
+                }
+                if self._catalog_transport is not None:
+                    client_kwargs["transport"] = self._catalog_transport
+                async with httpx.AsyncClient(**client_kwargs) as plain_client:
                     response = await plain_client.get("/models")
                 data = response.json() if response.status_code == 200 else None
                 records = data.get("data") if isinstance(data, dict) else None
@@ -1251,16 +1259,8 @@ class OpenRouterProvider(ChatCompletionsProvider):
         model_to_use = reasoned_model
 
         # Build messages
-        system_prompt = self.build_system_prompt(
-            batch.target_language,
-            batch.source_language,
-            batch.context_title,
-            batch.context_media_type,
-            source=batch.source,
-            target=batch.target,
-            media=batch.media,
-        )
-        user_content = self.format_input_for_translation(batch.lines)
+        system_prompt = self.build_batch_system_prompt(batch)
+        user_content = self.format_batch_input(batch)
 
         # Build provider routing configuration (may append :nitro/:floor to the slug)
         model_to_use, provider_params = self._build_provider_payload(
@@ -1487,9 +1487,24 @@ class OpenRouterProvider(ChatCompletionsProvider):
                     payload["provider"]["data_collection"] = provider_config.data_collection
                 payload["session_id"] = decision.session_id
             self._cap_prices_to_the_reservation(payload, bare_model, config_override)
+            worst_case = self._worst_case_charge(payload, bare_model)
+            meter = getattr(config_override, "_usage_meter", None)
+            if (
+                worst_case is None
+                and getattr(config_override, "_require_known_price", False)
+                and meter is not None
+                and meter.budget is not None
+            ):
+                raise InvalidConfigError(
+                    f"Cannot override model to {bare_model!r}: pricing or output limit is "
+                    "unknown while a spend cap is active",
+                    provider=self.provider_name,
+                    field_errors={"model_override": "pricing or output limit is unknown"},
+                    reason="unknown_model_pricing",
+                )
             reservation = await reserve_request(
                 config_override,
-                self._worst_case_charge(payload, bare_model),
+                worst_case,
                 self.provider_name,
                 bare_model,
             )
@@ -1510,7 +1525,8 @@ class OpenRouterProvider(ChatCompletionsProvider):
                 else:
                     # The reply states no charge, so its hold stays: it may have been billed.
                     result.billing_unknown = True
-            self._validate_and_warn_unchanged(batch.lines, result.translations)
+            if batch.task_mode != "transform":
+                self._validate_and_warn_unchanged(batch.lines, result.translations)
             if decision is not None:
                 requested = {str(line["index"]) for line in batch.lines}
                 returned = {

@@ -62,9 +62,11 @@ from subtitle_translator.core.backends import (
     Choice,
     Connection,
     FieldType,
+    ModelOverride,
     OpenedBackend,
     SettingField,
     Validation,
+    clean_model_override,
     request_timeout_of,
 )
 from subtitle_translator.core.errors import InvalidConfigError
@@ -472,6 +474,43 @@ class _HarnessBackendType(BackendType):
             requestTimeout=timeout,
         )
         return OpenedBackend(provider, base, config, settings["model"], settings["batch_size"])
+
+    async def resolve_model_override(
+        self,
+        connection: Connection,
+        opened: OpenedBackend,
+        model_override: str,
+        *,
+        require_pricing: bool,
+    ) -> ModelOverride:
+        raw = clean_model_override(model_override, provider=self.type_id)
+        normalized, problem = _normalize_model(self.harness_name, raw)
+        if problem:
+            raise InvalidConfigError(
+                f"The {self.display_name} model override is not valid",
+                provider=self.type_id,
+                field_errors={"model_override": problem},
+            )
+        # CLI harnesses are subscription or local-shim backed and never carry per-token billing.
+        return ModelOverride(
+            model=normalized,
+            changed=normalized != opened.model,
+            price_input=0.0 if normalized != opened.model else None,
+            price_output=0.0 if normalized != opened.model else None,
+            pricing_known=True,
+        )
+
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, Any],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        # CLI harnesses are subscription or local-shim backed and never carry per-token billing.
+        return 0.0, 0.0
 
     async def options(
         self,

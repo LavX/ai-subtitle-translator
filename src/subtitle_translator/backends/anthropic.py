@@ -17,6 +17,7 @@ from subtitle_translator.backends.models_dev import (
     context_length,
     fetch_models_dev,
     lookup_catalog_meta,
+    lookup_model_pricing,
     model_prices,
 )
 from subtitle_translator.core.backends import (
@@ -25,9 +26,11 @@ from subtitle_translator.core.backends import (
     Choice,
     Connection,
     FieldType,
+    ModelOverride,
     OpenedBackend,
     SettingField,
     Validation,
+    clean_model_override,
     request_timeout_of,
 )
 from subtitle_translator.core.errors import (
@@ -180,15 +183,7 @@ class AnthropicProvider(ChatCompletionsProvider):
         temperature: float | None,
         config: Optional["TranslationConfig"],
     ) -> dict[str, Any]:
-        system = self.build_system_prompt(
-            batch.target_language,
-            batch.source_language,
-            batch.context_title,
-            batch.context_media_type,
-            source=batch.source,
-            target=batch.target,
-            media=batch.media,
-        )
+        system = self.build_batch_system_prompt(batch)
         raw_temp = (
             config.temperature
             if config is not None and config.temperature is not None
@@ -197,43 +192,65 @@ class AnthropicProvider(ChatCompletionsProvider):
             else self.settings.openrouter_temperature
         )
         clamped_temp = max(0.0, min(1.0, float(raw_temp)))
-        cap = getattr(config, "_max_output_tokens_cap", None) if config is not None else None
-        max_tokens = (
-            min(self.max_output_tokens, cap)
-            if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
-            else self.max_output_tokens
-        )
+        max_tokens = self._effective_max_tokens(config)
         payload: dict[str, Any] = {
             "model": model_id,
             "max_tokens": max_tokens,
             "system": system,
             "messages": [
-                {"role": "user", "content": self.format_input_for_translation(batch.lines)}
+                {"role": "user", "content": self.format_batch_input(batch)}
             ],
         }
         if "temperature" not in self._rejected.get(model_id, ()):
             payload["temperature"] = clamped_temp
         return payload
 
-    def _worst_case(self, payload: dict[str, Any]) -> float:
+    def _effective_max_tokens(self, config: Optional["TranslationConfig"]) -> int:
+        max_tokens = self.max_output_tokens
+        if config is None:
+            return max_tokens
+        for attr in ("_max_output_tokens_cap", "_output_ceiling_override"):
+            bound = getattr(config, attr, None)
+            if isinstance(bound, int) and not isinstance(bound, bool) and bound > 0:
+                max_tokens = min(max_tokens, bound)
+        return max_tokens
+
+    def _effective_prices(self, config: Optional["TranslationConfig"]) -> tuple[float, float]:
+        override = getattr(config, "_price_override", None) if config is not None else None
+        if isinstance(override, tuple) and len(override) == 2:
+            return float(override[0]), float(override[1])
+        return self.price_input, self.price_output
+
+    def _worst_case(
+        self, payload: dict[str, Any], config: Optional["TranslationConfig"] = None
+    ) -> float:
+        price_in, price_out = self._effective_prices(config)
         system_bytes = len(str(payload.get("system", "")).encode("utf-8"))
         msg_bytes = sum(
             len(str(msg.get("content", "")).encode("utf-8"))
             for msg in (payload.get("messages") or [])
             if isinstance(msg, dict)
         )
-        input_cost = (system_bytes + msg_bytes + 16) * self.price_input / 1_000_000
-        output_tokens = int(payload.get("max_tokens") or self.max_output_tokens)
-        output_cost = output_tokens * self.price_output / 1_000_000
+        input_cost = (system_bytes + msg_bytes + 16) * price_in / 1_000_000
+        output_tokens = int(payload.get("max_tokens") or self._effective_max_tokens(config))
+        output_cost = output_tokens * price_out / 1_000_000
         return input_cost + output_cost
 
     def _priced_cost(
-        self, prompt: int | None, completion: int | None, total: int | None
+        self,
+        prompt: int | None,
+        completion: int | None,
+        total: int | None,
+        config: Optional["TranslationConfig"] = None,
     ) -> float | None:
-        return priced_cost(self.price_input, self.price_output, prompt, completion, total)
+        price_in, price_out = self._effective_prices(config)
+        return priced_cost(price_in, price_out, prompt, completion, total)
 
     def _attach_error_usage(
-        self, error: TranslationProviderError, response: httpx.Response
+        self,
+        error: TranslationProviderError,
+        response: httpx.Response,
+        config: Optional["TranslationConfig"] = None,
     ) -> None:
         try:
             body = response.json()
@@ -242,14 +259,18 @@ class AnthropicProvider(ChatCompletionsProvider):
         prompt_tokens, completion_tokens, total_tokens = _reported_usage(body)
         if total_tokens:
             error.tokens_used = total_tokens
-        if self.prices_requests and total_tokens is not None:
-            cost = self._priced_cost(prompt_tokens, completion_tokens, total_tokens)
+        price_in, price_out = self._effective_prices(config)
+        if (price_in > 0 or price_out > 0) and total_tokens is not None:
+            cost = priced_cost(price_in, price_out, prompt_tokens, completion_tokens, total_tokens)
             if cost is not None:
                 error.cost = cost
                 error.billing_unknown = False
 
     def _classify_response(
-        self, response: httpx.Response, model: str
+        self,
+        response: httpx.Response,
+        model: str,
+        config: Optional["TranslationConfig"] = None,
     ) -> TranslationProviderError:
         code = response.status_code
         err_type, message = _parse_anthropic_error(response)
@@ -301,7 +322,7 @@ class AnthropicProvider(ChatCompletionsProvider):
                 provider=self.provider_name,
                 status_code=code,
             )
-        self._attach_error_usage(error, response)
+        self._attach_error_usage(error, response, config)
         return error
 
     async def translate_batch(
@@ -321,11 +342,16 @@ class AnthropicProvider(ChatCompletionsProvider):
 
         model_id = self._model(model, config_override)
         payload = self._payload(batch, model_id, temperature, config_override)
+        price_in, price_out = self._effective_prices(config_override)
+        is_priced = price_in > 0 or price_out > 0
         for _ in range(2):
             reservation = None
-            if self.prices_requests:
+            if is_priced:
                 reservation = await reserve_request(
-                    config_override, self._worst_case(payload), self.provider_name, model_id
+                    config_override,
+                    self._worst_case(payload, config_override),
+                    self.provider_name,
+                    model_id,
                 )
 
             try:
@@ -349,7 +375,7 @@ class AnthropicProvider(ChatCompletionsProvider):
                     refusal = TranslationProviderError(
                         "optional field refused", provider=self.provider_name
                     )
-                    self._attach_error_usage(refusal, response)
+                    self._attach_error_usage(refusal, response, config_override)
                     await settle_request(
                         config_override, reservation, refusal.tokens_used, refusal.cost
                     )
@@ -361,7 +387,7 @@ class AnthropicProvider(ChatCompletionsProvider):
                     continue
 
             if response.status_code >= 400:
-                raise self._classify_response(response, model_id)
+                raise self._classify_response(response, model_id, config_override)
             break
 
         try:
@@ -371,7 +397,7 @@ class AnthropicProvider(ChatCompletionsProvider):
                 "Claude returned invalid JSON",
                 provider=self.provider_name,
                 raw_response=response.text[:1000],
-                billing_unknown=self.prices_requests,
+                billing_unknown=is_priced,
             ) from error
 
         if not isinstance(data, dict):
@@ -379,16 +405,16 @@ class AnthropicProvider(ChatCompletionsProvider):
                 f"Expected JSON object from Claude, got {type(data).__name__}",
                 provider=self.provider_name,
                 raw_response=str(data)[:1000],
-                billing_unknown=self.prices_requests,
+                billing_unknown=is_priced,
             )
 
         prompt_tokens, completion_tokens, total_tokens = _reported_usage(data)
         cost = (
-            self._priced_cost(prompt_tokens, completion_tokens, total_tokens)
-            if self.prices_requests
+            priced_cost(price_in, price_out, prompt_tokens, completion_tokens, total_tokens)
+            if is_priced
             else None
         )
-        billing_unknown = self.prices_requests and cost is None
+        billing_unknown = is_priced and cost is None
 
         stop_reason = data.get("stop_reason")
         if stop_reason == "refusal":
@@ -405,7 +431,7 @@ class AnthropicProvider(ChatCompletionsProvider):
                 "%s stopped at its %s-token output budget and the reply may be cut short. "
                 "Lower the batch size or raise the output budget.",
                 model_id,
-                self.max_output_tokens,
+                payload.get("max_tokens") or self.max_output_tokens,
             )
 
         blocks = data.get("content")
@@ -435,7 +461,8 @@ class AnthropicProvider(ChatCompletionsProvider):
             error.billing_unknown = billing_unknown
             raise
 
-        self._validate_and_warn_unchanged(batch.lines, translations)
+        if batch.task_mode != "transform":
+            self._validate_and_warn_unchanged(batch.lines, translations)
         actual_model = data.get("model") if isinstance(data.get("model"), str) else model_id
         return TranslationResult(
             translations=translations,
@@ -679,6 +706,53 @@ class AnthropicBackendType(BackendType):
             settings["model"],
             settings["batch_size"],
         )
+
+    async def resolve_model_override(
+        self,
+        connection: Connection,
+        opened: OpenedBackend,
+        model_override: str,
+        *,
+        require_pricing: bool,
+    ) -> ModelOverride:
+        normalized = clean_model_override(model_override, provider=self.type_id)
+        if normalized == opened.model:
+            return ModelOverride(model=normalized, changed=False, pricing_known=True)
+        inp, outp, out_limit = await lookup_model_pricing(
+            "anthropic", normalized, self._transport, self._clock
+        )
+        if inp is not None and outp is not None:
+            return ModelOverride(
+                model=normalized,
+                changed=True,
+                price_input=inp,
+                price_output=outp,
+                output_ceiling=out_limit,
+                pricing_known=True,
+            )
+        return ModelOverride(
+            model=normalized,
+            changed=True,
+            price_input=0.0,
+            price_output=0.0,
+            pricing_known=False,
+        )
+
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, Any],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        inp, outp, _ = await lookup_model_pricing(
+            "anthropic", model, self._transport, self._clock
+        )
+        if inp is not None and outp is not None:
+            return inp, outp
+        return None
 
     async def options(
         self,

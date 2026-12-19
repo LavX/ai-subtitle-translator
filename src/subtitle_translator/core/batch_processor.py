@@ -4,14 +4,21 @@ import asyncio
 import inspect
 import logging
 from collections import Counter, defaultdict, deque
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from subtitle_translator.core.batch_sizing import MIN_BATCH_SIZE, BatchSizeResolver
 from subtitle_translator.core.context import Language, MediaContext
-from subtitle_translator.core.errors import STOP_KINDS, ErrorKind, error_kind, most_severe
-from subtitle_translator.core.models import TranslationConfig
+from subtitle_translator.core.errors import (
+    STOP_KINDS,
+    ErrorKind,
+    InvalidConfigError,
+    error_kind,
+    most_severe,
+)
+from subtitle_translator.core.models import MAX_OVERLAP_CONTEXT, TaskMode, TranslationConfig
+from subtitle_translator.core.prompt import validate_system_prompt, validate_task_mode
 from subtitle_translator.core.provider import (
     InvalidResponseError,
     ProviderTimeoutError,
@@ -156,6 +163,95 @@ def _split_off_blank(
     return translatable, blank
 
 
+def _copy_cues(cues: Sequence[dict[str, str]]) -> list[dict[str, str]]:
+    """Return fresh shallow copies so downstream mutation cannot alter context or retries."""
+    return [{"index": str(cue["index"]), "content": str(cue["content"])} for cue in cues]
+
+
+def _locate_in_context(
+    lines: Sequence[dict[str, str]], context: Sequence[dict[str, str]]
+) -> list[int]:
+    """Map each line to its position inside context, advancing in sequence order."""
+    if not context:
+        return []
+    by_index: dict[str, list[int]] = defaultdict(list)
+    for pos, cue in enumerate(context):
+        by_index[str(cue["index"])].append(pos)
+    positions: list[int] = []
+    cursor = 0
+    for line in lines:
+        slots = by_index.get(str(line["index"]))
+        if not slots:
+            positions.append(-1)
+            continue
+        chosen = next((slot for slot in slots if slot >= cursor), slots[0])
+        positions.append(chosen)
+        cursor = chosen + 1
+    return positions
+
+
+def _sub_batch_context(
+    window: Sequence[dict[str, str]],
+    line_positions: Sequence[int],
+    offset: int,
+    count: int,
+    overlap: int,
+    sub_lines: Sequence[dict[str, str]],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Slice read-only preceding and following cues for sub_lines from an ordered window."""
+    if overlap <= 0 or count <= 0 or not window:
+        return [], []
+    slots = [pos for pos in line_positions[offset : offset + count] if pos >= 0]
+    if not slots:
+        return [], []
+    first, last = slots[0], slots[-1]
+    requested = {str(line["index"]) for line in sub_lines}
+    before = [
+        cue
+        for cue in _copy_cues(window[max(0, first - overlap) : first])
+        if cue["index"] not in requested
+    ]
+    after = [
+        cue
+        for cue in _copy_cues(window[last + 1 : last + 1 + overlap])
+        if cue["index"] not in requested
+    ]
+    return before, after
+
+
+def _validate_task_options(
+    task_mode: object,
+    system_prompt: object,
+    chunk_size: object,
+    overlap_context: object,
+    provider: str,
+) -> tuple[TaskMode, int]:
+    mode = validate_task_mode(task_mode, provider=provider)
+    if mode == "transform":
+        validate_system_prompt(system_prompt, provider=provider)
+    if chunk_size is not None and (
+        isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1
+    ):
+        raise InvalidConfigError(
+            "chunk_size must be a whole number of at least 1",
+            provider=provider,
+            field_errors={"chunk_size": "must be a whole number of at least 1"},
+        )
+    if (
+        isinstance(overlap_context, bool)
+        or not isinstance(overlap_context, int)
+        or not 0 <= overlap_context <= MAX_OVERLAP_CONTEXT
+    ):
+        raise InvalidConfigError(
+            f"overlap_context must be a whole number from 0 to {MAX_OVERLAP_CONTEXT}",
+            provider=provider,
+            field_errors={
+                "overlap_context": f"must be a whole number from 0 to {MAX_OVERLAP_CONTEXT}"
+            },
+        )
+    return mode, overlap_context
+
+
 class BatchProcessor:
     """Handles batch processing of subtitle translations."""
 
@@ -194,7 +290,14 @@ class BatchProcessor:
         billed without reporting keeps its holds: one cut off by the batch deadline or a cancel,
         and one the provider gave up on (its own timeout, a connection broken after sending)."""
         with call_scope() as holds:
-            if not getattr(self.provider, "prices_requests", False):
+            price_override = getattr(config_override, "_price_override", None)
+            if isinstance(price_override, tuple) and len(price_override) == 2:
+                provider_prices = price_override[0] > 0 or price_override[1] > 0
+                if not provider_prices:
+                    await reserve_request(
+                        config_override, 0.0, self.provider.provider_name, model_id
+                    )
+            elif not getattr(self.provider, "prices_requests", False):
                 await reserve_request(
                     config_override, None, self.provider.provider_name, model_id
                 )
@@ -217,7 +320,9 @@ class BatchProcessor:
             )
             return result
 
-    def _model_output_ceiling(self, model: str) -> int | None:
+    def _model_output_ceiling(
+        self, model: str, output_ceiling_override: int | None = None
+    ) -> int | None:
         """What the catalog says this model will write, when the provider knows.
 
         Not every provider publishes one, and the catalog may not be loaded yet, so
@@ -227,10 +332,33 @@ class BatchProcessor:
         # Planning is synchronous, so the lookup has to be too: anything awaitable
         # here is not the capability this asks for. The catalog is loaded separately,
         # before planning, by _warm_model_capabilities.
-        if not callable(lookup) or inspect.iscoroutinefunction(lookup):
-            return None
-        ceiling = lookup(model)
-        return ceiling if isinstance(ceiling, int) and not isinstance(ceiling, bool) else None
+        ceiling = None
+        if callable(lookup) and not inspect.iscoroutinefunction(lookup):
+            value = lookup(model)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                ceiling = value
+        if (
+            isinstance(output_ceiling_override, int)
+            and not isinstance(output_ceiling_override, bool)
+            and output_ceiling_override > 0
+        ):
+            ceiling = (
+                min(ceiling, output_ceiling_override)
+                if ceiling is not None
+                else output_ceiling_override
+            )
+        return ceiling
+
+    def _resolve_model_batch_size(
+        self, model: str, output_ceiling_override: int | None = None
+    ) -> int:
+        metadata = self.provider.get_model_metadata(model)
+        return self.resolver.resolve(
+            model,
+            context_length=metadata.get("context_length") if metadata else None,
+            max_batch_size=metadata.get("max_batch_size") if metadata else None,
+            output_ceiling=self._model_output_ceiling(model, output_ceiling_override),
+        )
 
     async def _warm_model_capabilities(self) -> None:
         """Give the provider a chance to load the catalog before batches are planned."""
@@ -246,6 +374,9 @@ class BatchProcessor:
         lines: list[dict[str, str]],
         batch_size: int | None = None,
         model: str | None = None,
+        *,
+        chunk_size: int | None = None,
+        output_ceiling_override: int | None = None,
     ) -> list[list[dict[str, str]]]:
         """
         Split lines into batches.
@@ -254,24 +385,31 @@ class BatchProcessor:
             lines: List of {"index": "X", "content": "text"} dictionaries
             batch_size: Optional batch size override
             model: Optional model ID for adaptive batch sizing
+            chunk_size: Optional caller upper bound clamped by BatchSizeResolver and model ceilings
+            output_ceiling_override: Optional resolved model output-token ceiling
 
         Returns:
             List of batches, each being a list of line dictionaries
         """
+        if chunk_size is not None and (
+            isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1
+        ):
+            raise InvalidConfigError(
+                "chunk_size must be a whole number of at least 1",
+                provider=str(getattr(self.provider, "provider_name", "unknown")),
+                field_errors={"chunk_size": "must be a whole number of at least 1"},
+            )
         if batch_size:
             size = batch_size
         elif model:
-
-            metadata = self.provider.get_model_metadata(model)
-            resolver = self.resolver
-            size = resolver.resolve(
-                model,
-                context_length=metadata.get("context_length") if metadata else None,
-                max_batch_size=metadata.get("max_batch_size") if metadata else None,
-                output_ceiling=self._model_output_ceiling(model),
-            )
+            size = self._resolve_model_batch_size(model, output_ceiling_override)
         else:
             size = self.settings.batch_size
+        if chunk_size is not None:
+            limits = [size, chunk_size]
+            if model and batch_size:
+                limits.append(self._resolve_model_batch_size(model, output_ceiling_override))
+            size = max(1, min(limits))
 
         batches = []
         for i in range(0, len(lines), size):
@@ -293,6 +431,7 @@ class BatchProcessor:
         _check_learned_size: bool = True,
         _prior_retries: int = 0,
         _prior_attempts: int = 0,
+        _overlap_context: int | None = None,
     ) -> BatchResult:
         """
         Process a single batch with retry logic.
@@ -313,6 +452,30 @@ class BatchProcessor:
             config_override = (config_override or TranslationConfig()).for_operation()
         if self.meter is not None:
             config_override._usage_meter = self.meter
+
+        provider_name = str(getattr(self.provider, "provider_name", "unknown"))
+        is_transform = validate_task_mode(batch.task_mode, provider=provider_name) == "transform"
+        if is_transform:
+            validate_system_prompt(batch.system_prompt, provider=provider_name)
+            orig_before = _copy_cues(batch.context_before)
+            orig_lines = _copy_cues(batch.lines)
+            orig_after = _copy_cues(batch.context_after)
+            overlap = (
+                max(len(orig_before), len(orig_after))
+                if _overlap_context is None
+                else _overlap_context
+            )
+            context_window: tuple[dict[str, str], ...] = (
+                (*orig_before, *orig_lines, *orig_after) if overlap > 0 else ()
+            )
+            line_positions = list(range(len(orig_before), len(orig_before) + len(orig_lines)))
+        else:
+            orig_before = []
+            orig_lines = batch.lines
+            orig_after = []
+            overlap = 0
+            context_window = ()
+            line_positions = []
 
         retries = 0
         timeout_retries = 0
@@ -410,7 +573,14 @@ class BatchProcessor:
                     activity(f"using learned limit of {learned_size} lines per request")
                     return _billed(
                         await self._process_sub_batches(
-                            batch,
+                            replace(
+                                batch,
+                                lines=_copy_cues(orig_lines),
+                                context_before=_copy_cues(orig_before),
+                                context_after=_copy_cues(orig_after),
+                            )
+                            if is_transform
+                            else batch,
                             batch_index,
                             learned_size,
                             model,
@@ -422,6 +592,9 @@ class BatchProcessor:
                             _is_adaptive_retry=_is_adaptive_retry,
                             _prior_retries=_prior_retries + retries,
                             _prior_attempts=_prior_attempts + retries,
+                            _overlap_context=overlap,
+                            _context_window=context_window,
+                            _line_positions=line_positions,
                         ),
                         add_retries=True,
                     )
@@ -434,8 +607,18 @@ class BatchProcessor:
                 f"(attempt {_prior_attempts + retries + 1})"
             )
             try:
+                outbound = (
+                    replace(
+                        batch,
+                        lines=_copy_cues(orig_lines),
+                        context_before=_copy_cues(orig_before),
+                        context_after=_copy_cues(orig_after),
+                    )
+                    if is_transform
+                    else batch
+                )
                 result = await self._send(
-                    batch, model, temperature, config_override, model_id, _deadline
+                    outbound, model, temperature, config_override, model_id, _deadline
                 )
 
                 # Every requested position has to come back. A response with the right
@@ -463,6 +646,15 @@ class BatchProcessor:
                         # The cues the reply did answer are kept; only the rest are
                         # requested again, so a reply cut off near its end is not
                         # paid for twice.
+                        kept_pairs = [
+                            (idx, line)
+                            for idx, line in enumerate(orig_lines if is_transform else batch.lines)
+                            if str(line["index"]) not in retained
+                        ]
+                        remaining_lines = [line for _, line in kept_pairs]
+                        remaining_positions = (
+                            [line_positions[idx] for idx, _ in kept_pairs] if is_transform else None
+                        )
                         return _billed(
                             await self._retry_with_smaller_batches(
                                 batch,
@@ -475,11 +667,10 @@ class BatchProcessor:
                                 _activity_callback,
                                 _prior_retries=_prior_retries + retries,
                                 _prior_attempts=_prior_attempts + retries + 1,
-                                _remaining_lines=[
-                                    line
-                                    for line in batch.lines
-                                    if str(line["index"]) not in retained
-                                ],
+                                _remaining_lines=remaining_lines,
+                                _overlap_context=overlap,
+                                _context_window=context_window,
+                                _line_positions=remaining_positions,
                             ),
                             add_retries=True,
                         )
@@ -527,7 +718,14 @@ class BatchProcessor:
                 if can_adaptive:
                     return _billed(
                         await self._retry_with_smaller_batches(
-                            batch,
+                            replace(
+                                batch,
+                                lines=_copy_cues(orig_lines),
+                                context_before=_copy_cues(orig_before),
+                                context_after=_copy_cues(orig_after),
+                            )
+                            if is_transform
+                            else batch,
                             batch_index,
                             model,
                             temperature,
@@ -537,6 +735,9 @@ class BatchProcessor:
                             _activity_callback,
                             _prior_retries=_prior_retries + retries,
                             _prior_attempts=_prior_attempts + retries + 1,
+                            _overlap_context=overlap,
+                            _context_window=context_window,
+                            _line_positions=line_positions if is_transform else None,
                         ),
                         add_retries=True,
                     )
@@ -649,7 +850,14 @@ class BatchProcessor:
                     # stalling, but the split must not be recorded as a size failure.
                     return _billed(
                         await self._retry_with_smaller_batches(
-                            batch,
+                            replace(
+                                batch,
+                                lines=_copy_cues(orig_lines),
+                                context_before=_copy_cues(orig_before),
+                                context_after=_copy_cues(orig_after),
+                            )
+                            if is_transform
+                            else batch,
                             batch_index,
                             model,
                             temperature,
@@ -660,6 +868,9 @@ class BatchProcessor:
                             _prior_retries=_prior_retries + retries,
                             _prior_attempts=_prior_attempts + retries + 1,
                             _record_size_failure=False,
+                            _overlap_context=overlap,
+                            _context_window=context_window,
+                            _line_positions=line_positions if is_transform else None,
                         ),
                         add_retries=True,
                     )
@@ -769,6 +980,9 @@ class BatchProcessor:
         _prior_attempts: int = 0,
         _record_size_failure: bool = True,
         _remaining_lines: list[dict[str, str]] | None = None,
+        _overlap_context: int = 0,
+        _context_window: Sequence[dict[str, str]] = (),
+        _line_positions: Sequence[int] | None = None,
     ) -> BatchResult:
         """Retry a failed batch by splitting it into smaller sub-batches.
 
@@ -814,6 +1028,9 @@ class BatchProcessor:
             _is_adaptive_retry=True,
             _prior_retries=_prior_retries,
             _prior_attempts=_prior_attempts,
+            _overlap_context=_overlap_context,
+            _context_window=_context_window,
+            _line_positions=_line_positions,
         )
 
     async def _process_sub_batches(
@@ -830,6 +1047,9 @@ class BatchProcessor:
         _is_adaptive_retry: bool = False,
         _prior_retries: int = 0,
         _prior_attempts: int = 0,
+        _overlap_context: int = 0,
+        _context_window: Sequence[dict[str, str]] = (),
+        _line_positions: Sequence[int] | None = None,
     ) -> BatchResult:
         """Dispatch smaller requests within the original root's budget and result."""
 
@@ -869,7 +1089,24 @@ class BatchProcessor:
             # Resizing pending work is not a failure and does not spend a retry.
             size = resolver.limit_planned_size(model_id, batch_size)
             sub_batch_lines = batch.lines[offset : offset + size]
-            sub_batch = replace(batch, lines=sub_batch_lines)
+            if batch.task_mode == "transform":
+                positions = _line_positions or ()
+                sub_before, sub_after = _sub_batch_context(
+                    _context_window,
+                    positions,
+                    offset,
+                    len(sub_batch_lines),
+                    _overlap_context,
+                    sub_batch_lines,
+                )
+                sub_batch = replace(
+                    batch,
+                    lines=_copy_cues(sub_batch_lines),
+                    context_before=sub_before,
+                    context_after=sub_after,
+                )
+            else:
+                sub_batch = replace(batch, lines=sub_batch_lines)
             sub_result = await self.process_batch(
                 sub_batch,
                 batch_index,
@@ -885,6 +1122,7 @@ class BatchProcessor:
                 _check_learned_size=False,
                 _prior_retries=_prior_retries,
                 _prior_attempts=_prior_attempts,
+                _overlap_context=_overlap_context if batch.task_mode == "transform" else None,
             )
             all_translations.extend(sub_result.translations)
             if sub_result.translations and sub_result.model_used:
@@ -962,6 +1200,11 @@ class BatchProcessor:
         target: Language | None = None,
         media: MediaContext | None = None,
         on_root_result: Callable[[BatchResult, list[dict[str, str]]], Awaitable[None]] | None = None,
+        task_mode: TaskMode = "translate",
+        system_prompt: str | None = None,
+        chunk_size: int | None = None,
+        overlap_context: int = 0,
+        context_lines: list[dict[str, str]] | None = None,
     ) -> BatchProcessingResult:
         """
         Process all batches with parallel processing support.
@@ -993,6 +1236,15 @@ class BatchProcessor:
         if self.meter is not None:
             config_override._usage_meter = self.meter
 
+        mode, overlap = _validate_task_options(
+            task_mode,
+            system_prompt,
+            chunk_size,
+            overlap_context,
+            str(getattr(self.provider, "provider_name", "unknown")),
+        )
+        effective_overlap = overlap if mode == "transform" else 0
+
         # Determine model to use (config override takes precedence)
         if config_override and config_override.model:
             model_to_use = config_override.model
@@ -1007,7 +1259,26 @@ class BatchProcessor:
         lines, blank_lines = _split_off_blank(lines)
 
         await self._warm_model_capabilities()
-        batches = self.create_batches(lines, batch_size, model=model_to_use)
+        batches = self.create_batches(
+            lines,
+            batch_size,
+            model=model_to_use,
+            chunk_size=chunk_size,
+            output_ceiling_override=getattr(config_override, "_output_ceiling_override", None),
+        )
+        root_contexts: dict[int, tuple[list[dict[str, str]], list[dict[str, str]]]] = {}
+        if mode == "transform" and effective_overlap > 0 and batches:
+            source_context = (
+                _split_off_blank(context_lines)[0] if context_lines is not None else lines
+            )
+            context_window = _copy_cues(source_context)
+            line_positions = _locate_in_context(lines, context_window)
+            cursor = 0
+            for bi, bl in enumerate(batches):
+                root_contexts[bi] = _sub_batch_context(
+                    context_window, line_positions, cursor, len(bl), effective_overlap, bl
+                )
+                cursor += len(bl)
 
         # Determine parallel batch count (config override takes precedence)
         if config_override and config_override.parallel_batches:
@@ -1045,8 +1316,9 @@ class BatchProcessor:
             # The root budget starts when the request actually starts, after pacing.
             if stagger > 0:
                 await asyncio.sleep(stagger)
+            before, after = root_contexts.get(bi, ([], []))
             b = TranslationBatch(
-                lines=bl,
+                lines=_copy_cues(bl) if mode == "transform" else bl,
                 source_language=source_language,
                 target_language=target_language,
                 context_title=context_title,
@@ -1054,6 +1326,10 @@ class BatchProcessor:
                 source=source,
                 target=target,
                 media=media,
+                task_mode=mode,
+                system_prompt=system_prompt if mode == "transform" else None,
+                context_before=_copy_cues(before) if before else [],
+                context_after=_copy_cues(after) if after else [],
             )
 
             def batch_activity(message: str) -> None:
@@ -1068,6 +1344,7 @@ class BatchProcessor:
                 config_override=config_override,
                 _rate_limit_lock=rate_limit_lock,
                 _activity_callback=batch_activity,
+                _overlap_context=effective_overlap if mode == "transform" else None,
             )
             return bi, bl, r
 
@@ -1211,6 +1488,11 @@ class BatchProcessor:
         source: Language | None = None,
         target: Language | None = None,
         media: MediaContext | None = None,
+        task_mode: TaskMode = "translate",
+        system_prompt: str | None = None,
+        chunk_size: int | None = None,
+        overlap_context: int = 0,
+        context_lines: list[dict[str, str]] | None = None,
     ) -> AsyncGenerator[tuple[BatchResult, BatchProgress]]:
         """
         Process batches and yield results as they complete.
@@ -1238,8 +1520,35 @@ class BatchProcessor:
             config_override = (config_override or TranslationConfig()).for_operation()
         if self.meter is not None:
             config_override._usage_meter = self.meter
+        mode, overlap = _validate_task_options(
+            task_mode,
+            system_prompt,
+            chunk_size,
+            overlap_context,
+            str(getattr(self.provider, "provider_name", "unknown")),
+        )
+        effective_overlap = overlap if mode == "transform" else 0
         await self._warm_model_capabilities()
-        batches = self.create_batches(lines, batch_size, model=config_override.model or model)
+        batches = self.create_batches(
+            lines,
+            batch_size,
+            model=config_override.model or model,
+            chunk_size=chunk_size,
+            output_ceiling_override=getattr(config_override, "_output_ceiling_override", None),
+        )
+        root_contexts: dict[int, tuple[list[dict[str, str]], list[dict[str, str]]]] = {}
+        if mode == "transform" and effective_overlap > 0 and batches:
+            source_context = (
+                _split_off_blank(context_lines)[0] if context_lines is not None else lines
+            )
+            context_window = _copy_cues(source_context)
+            line_positions = _locate_in_context(lines, context_window)
+            cursor = 0
+            for bi, bl in enumerate(batches):
+                root_contexts[bi] = _sub_batch_context(
+                    context_window, line_positions, cursor, len(bl), effective_overlap, bl
+                )
+                cursor += len(bl)
 
         progress = BatchProgress(
             total_batches=len(batches),
@@ -1249,8 +1558,9 @@ class BatchProcessor:
         translated_indices: set[str] = set()
         line_counts = Counter(str(line["index"]) for line in lines)
         for i, batch_lines in enumerate(batches):
+            before, after = root_contexts.get(i, ([], []))
             batch = TranslationBatch(
-                lines=batch_lines,
+                lines=_copy_cues(batch_lines) if mode == "transform" else batch_lines,
                 source_language=source_language,
                 target_language=target_language,
                 context_title=context_title,
@@ -1258,6 +1568,10 @@ class BatchProcessor:
                 source=source,
                 target=target,
                 media=media,
+                task_mode=mode,
+                system_prompt=system_prompt if mode == "transform" else None,
+                context_before=_copy_cues(before) if before else [],
+                context_after=_copy_cues(after) if after else [],
             )
 
             result = await self.process_batch(
@@ -1266,6 +1580,7 @@ class BatchProcessor:
                 model=model,
                 temperature=temperature,
                 config_override=config_override,
+                _overlap_context=effective_overlap if mode == "transform" else None,
             )
 
             progress.total_tokens += result.tokens_used
