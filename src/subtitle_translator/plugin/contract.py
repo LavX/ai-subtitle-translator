@@ -35,8 +35,10 @@ from subtitle_translator.plugin.wire import (
     read_connection,
     read_engine_settings,
     read_job,
+    read_pricing_request,
     write_checkpoint,
     write_error,
+    write_model_pricing,
     write_outcome,
     write_usage,
 )
@@ -97,10 +99,17 @@ def _meter_sinks(sink: "Sink | None"):
     return usage, reserve
 
 
+_REQUEST_FIELDS = frozenset(
+    {"task_mode", "system_prompt", "chunk_size", "overlap_context", "model_override"}
+)
+
+
 def _settings_fields(field_errors: dict[str, str] | None) -> dict[str, str]:
     """A back end names its own settings; Bazarr+ addresses them as connection.settings.<key>."""
     return {
-        key if key.startswith("connection.") else f"connection.settings.{key}": message
+        key
+        if key.startswith("connection.") or key in _REQUEST_FIELDS
+        else f"connection.settings.{key}": message
         for key, message in (field_errors or {}).items()
     }
 
@@ -266,6 +275,45 @@ class TranslatorContract:
             ) from None
         # A live choice fills nothing else, so the preset values are not part of the answer.
         return [{k: v for k, v in asdict(choice).items() if k != "fills"} for choice in choices]
+
+    async def resolve_model_pricing(
+        self,
+        backend_type: str,
+        model: str,
+        settings: dict | None = None,
+        default_price_input_per_million: float = 0.0,
+        default_price_output_per_million: float = 0.0,
+        context: BackendContext | None = None,
+    ) -> dict[str, float] | None:
+        try:
+            btype, cleaned_model, cleaned_settings, default_in, default_out = read_pricing_request(
+                backend_type,
+                model,
+                settings,
+                default_price_input_per_million,
+                default_price_output_per_million,
+            )
+        except WireError as error:
+            raise ContractError(
+                "invalid_config", error.message, field_errors={error.field: error.message}
+            ) from None
+        if not cleaned_model:
+            return None
+        backend = self._backend(btype)
+        try:
+            resolved = await backend.resolve_model_pricing(
+                cleaned_model,
+                cleaned_settings,
+                context or BackendContext(),
+                default_price_input=default_in,
+                default_price_output=default_out,
+            )
+        except (TranslationProviderError, httpx.HTTPError, OSError):
+            return None
+        if resolved is None:
+            return None
+        price_in, price_out = resolved
+        return write_model_pricing(price_in, price_out)
 
     async def test(
         self,

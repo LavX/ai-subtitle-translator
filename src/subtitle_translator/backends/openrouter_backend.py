@@ -18,9 +18,11 @@ from subtitle_translator.core.backends import (
     Choice,
     Connection,
     FieldType,
+    ModelOverride,
     OpenedBackend,
     SettingField,
     Validation,
+    clean_model_override,
 )
 from subtitle_translator.core.errors import InvalidConfigError
 from subtitle_translator.core.models import (
@@ -56,6 +58,7 @@ _PROVIDER_KEYS = (
     "data_collection",
 )
 SERVICE_TIERS = ("default", "flex", "priority")
+_PRICING_SUFFIXES = frozenset({"nitro", "floor", "online", "exacto", "extended"})
 
 
 def resolve_model(model: str) -> str:
@@ -312,9 +315,86 @@ class OpenRouterBackendType(BackendType):
                 else base.openrouter_max_tokens,
             }
         )
+        provider = self._factory(core)
+        if self._transport is not None and isinstance(provider, OpenRouterProvider):
+            provider._catalog_transport = self._transport
         return OpenedBackend(
-            self._factory(core), core, config, config.model or OPENROUTER_DEFAULT_MODEL, None
+            provider, core, config, config.model or OPENROUTER_DEFAULT_MODEL, None
         )
+
+    async def resolve_model_override(
+        self,
+        connection: Connection,
+        opened: OpenedBackend,
+        model_override: str,
+        *,
+        require_pricing: bool,
+    ) -> ModelOverride:
+        raw = clean_model_override(model_override, provider=self.type_id)
+        normalized = resolve_model(raw)
+        routing = connection.settings.get("routing") or "throughput"
+        if routing == "smartfast" and split_routing_suffix(normalized)[1] in ROUTING_SUFFIXES:
+            raise InvalidConfigError(
+                "The overridden model already carries a routing shortcut",
+                provider=self.type_id,
+                field_errors={"model_override": "cannot combine with SmartFast routing"},
+            )
+        if normalized == opened.model:
+            return ModelOverride(model=normalized, changed=False, pricing_known=True)
+        bare, _ = split_routing_suffix(normalized)
+        if bare.endswith(":free"):
+            return ModelOverride(model=normalized, changed=True, pricing_known=True)
+        provider = opened.provider
+        if isinstance(provider, OpenRouterProvider):
+            prices = provider._capability(provider._model_price_cache, bare)
+            if prices is None and not provider._model_params_fetched:
+                await provider.warm_model_capabilities()
+                prices = provider._capability(provider._model_price_cache, bare)
+            return ModelOverride(model=normalized, changed=True, pricing_known=prices is not None)
+        if self._transport is not None:
+            choices = await self.options(
+                "model", connection.settings, connection.secrets, BackendContext()
+            )
+            match = next((c for c in choices if c.value in (normalized, bare)), None)
+            known = (
+                match is not None
+                and match.prompt_price is not None
+                and match.completion_price is not None
+            )
+            return ModelOverride(model=normalized, changed=True, pricing_known=known)
+        return ModelOverride(model=normalized, changed=True, pricing_known=False)
+
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, Any],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        normalized = resolve_model(model)
+        base_id = normalized
+        if ":" in normalized:
+            stem, suffix = normalized.rsplit(":", 1)
+            if suffix in _PRICING_SUFFIXES:
+                base_id = stem
+        if model.endswith(":free") or normalized.endswith(":free") or base_id.endswith(":free"):
+            return 0.0, 0.0
+        match_ids: list[str] = []
+        for candidate in (model, normalized, base_id):
+            if candidate and candidate not in match_ids:
+                match_ids.append(candidate)
+        choices = await self.options("model", settings, {}, context)
+        by_id = {
+            choice.value: (float(choice.prompt_price), float(choice.completion_price))
+            for choice in choices
+            if choice.prompt_price is not None and choice.completion_price is not None
+        }
+        for candidate in match_ids:
+            if candidate in by_id:
+                return by_id[candidate]
+        return None
 
     async def options(self, field, settings, secrets, context) -> list[Choice]:
         if field != "model":

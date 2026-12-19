@@ -166,11 +166,14 @@ class InvalidConfigError(TranslationProviderError):
         provider: str = "unknown",
         field_errors: dict[str, str] | None = None,
         status_code: int | None = None,
+        *,
+        reason: str | None = None,
     ):
         super().__init__(
             message, provider, retryable=False, status_code=status_code, kind=ErrorKind.INVALID_CONFIG
         )
         self.field_errors = dict(field_errors or {})
+        self.reason = reason
 
 
 class DependencyUnavailableError(TranslationProviderError):

@@ -103,15 +103,7 @@ class OpenAICompatProvider(ChatCompletionsProvider):
         this request only; a subclass may remember it for later requests of the model."""
 
     def _payload(self, batch, model, temperature, config) -> dict[str, Any]:
-        system = self.build_system_prompt(
-            batch.target_language,
-            batch.source_language,
-            batch.context_title,
-            batch.context_media_type,
-            source=batch.source,
-            target=batch.target,
-            media=batch.media,
-        )
+        system = self.build_batch_system_prompt(batch)
         temp = (
             config.temperature
             if config is not None and config.temperature is not None
@@ -123,13 +115,19 @@ class OpenAICompatProvider(ChatCompletionsProvider):
             "model": model,
             "messages": [
                 {"role": "system", "content": system},
-                {"role": "user", "content": self.format_input_for_translation(batch.lines)},
+                {"role": "user", "content": self.format_batch_input(batch)},
             ],
             "temperature": temp,
             "response_format": {"type": "json_object"},
         }
         payload.update(self._extra_payload(model, config))
         return payload
+
+    def _effective_prices(self, config: Optional["TranslationConfig"]) -> tuple[float, float]:
+        override = getattr(config, "_price_override", None) if config is not None else None
+        if isinstance(override, tuple) and len(override) == 2:
+            return float(override[0]), float(override[1])
+        return self.price_input, self.price_output
 
     def _output_limit(self, model: str, payload: dict[str, Any]) -> int | None:
         """The request's own output limit, or the model's ceiling when it carries none."""
@@ -147,15 +145,29 @@ class OpenAICompatProvider(ChatCompletionsProvider):
         An output price with no output limit leaves the bound unknown. A request with a budget
         is refused rather than sent unbounded; without a budget it goes out as before.
         """
+        price_in, price_out = self._effective_prices(config)
         limit = self._output_limit(model, payload)
+        if limit is None and config is not None:
+            override_ceiling = getattr(config, "_output_ceiling_override", None)
+            if (
+                isinstance(override_ceiling, int)
+                and not isinstance(override_ceiling, bool)
+                and override_ceiling > 0
+            ):
+                limit = override_ceiling
         meter = getattr(config, "_usage_meter", None)
-        if limit is None and self.price_output > 0 and meter is not None and meter.budget is not None:
+        if limit is None and price_out > 0 and meter is not None and meter.budget is not None:
+            is_override = bool(
+                getattr(config, "_require_known_price", False)
+                or getattr(config, "_price_override", None) is not None
+            )
             raise InvalidConfigError(
                 "This connection prices output tokens but the request carries no output limit",
                 provider=self._name,
                 field_errors={
                     "max_tokens": "Set an output budget, or pick a model with a known output ceiling"
                 },
+                reason="unknown_model_pricing" if is_override else None,
             )
         messages = payload.get("messages") or []
         input_tokens = sum(
@@ -163,29 +175,44 @@ class OpenAICompatProvider(ChatCompletionsProvider):
             for message in messages
             if isinstance(message, dict)
         )
-        worst_case = (input_tokens + 16) * self.price_input / 1e6
+        worst_case = (input_tokens + 16) * price_in / 1e6
         if limit is not None:
-            worst_case += limit * self.price_output / 1e6
+            worst_case += limit * price_out / 1e6
         return worst_case
 
     def _priced_cost(
-        self, prompt: int | None, completion: int | None, total: int | None
+        self,
+        prompt: int | None,
+        completion: int | None,
+        total: int | None,
+        config: Optional["TranslationConfig"] = None,
     ) -> float | None:
-        return priced_cost(self.price_input, self.price_output, prompt, completion, total)
+        price_in, price_out = self._effective_prices(config)
+        return priced_cost(price_in, price_out, prompt, completion, total)
 
-    def _attach_usage(self, error: TranslationProviderError, response: httpx.Response) -> None:
+    def _attach_usage(
+        self,
+        error: TranslationProviderError,
+        response: httpx.Response,
+        config: Optional["TranslationConfig"] = None,
+    ) -> None:
         """Put the usage a reply reports on the error made from it, priced like any other."""
         tokens, cost = self._reported_usage(response)
         if tokens and not error.tokens_used:
             error.tokens_used = tokens
         if cost and not error.cost:
             error.cost = cost
-        self._price_error(error)
+        self._price_error(error, config)
 
-    def _price_error(self, error: TranslationProviderError) -> None:
-        if not self.prices_requests:
+    def _price_error(
+        self,
+        error: TranslationProviderError,
+        config: Optional["TranslationConfig"] = None,
+    ) -> None:
+        price_in, price_out = self._effective_prices(config)
+        if not (price_in > 0 or price_out > 0):
             return
-        cost = self._priced_cost(None, None, error.tokens_used)
+        cost = priced_cost(price_in, price_out, None, None, error.tokens_used)
         if cost is not None:
             error.cost = cost
             # The reported tokens put a charge on the call, so its hold is settled with it.
@@ -226,6 +253,8 @@ class OpenAICompatProvider(ChatCompletionsProvider):
     ) -> TranslationResult:
         model_id = self._model(model, config_override)
         payload = self._payload(batch, model_id, temperature, config_override)
+        price_in, price_out = self._effective_prices(config_override)
+        is_priced = price_in > 0 or price_out > 0
         pinned_key = (
             config_override.api_key if config_override and config_override.api_key else None
         )
@@ -236,7 +265,7 @@ class OpenAICompatProvider(ChatCompletionsProvider):
             if key is None and len(self.keys):
                 raise self._no_key_left(model_id)
             reservation = None
-            if self.prices_requests:
+            if is_priced:
                 reservation = await reserve_request(
                     config_override,
                     self._worst_case(model_id, payload, config_override),
@@ -276,7 +305,7 @@ class OpenAICompatProvider(ChatCompletionsProvider):
                     # The server turned the request down before doing any work, so the hold is
                     # given back; any usage it nevertheless reported is charged with it.
                     refusal = TranslationProviderError("optional field refused", provider=self._name)
-                    self._attach_usage(refusal, response)
+                    self._attach_usage(refusal, response, config_override)
                     await settle_request(
                         config_override, reservation, refusal.tokens_used, refusal.cost
                     )
@@ -289,18 +318,18 @@ class OpenAICompatProvider(ChatCompletionsProvider):
                 special = self.classify(response, model_id)
                 if special is not None:
                     # Whatever the classifier decides, the reply may state what the request cost.
-                    self._attach_usage(special, response)
+                    self._attach_usage(special, response, config_override)
                     raise special
                 result = await self._process_response(response, model_id)
             except AuthenticationError as error:
-                self._price_error(error)
+                self._price_error(error, config_override)
                 if pinned_key or not key:
                     raise
                 await self._release_unbilled(config_override, reservation, error)
                 self.keys.mark_invalid(key)
                 continue
             except QuotaExhaustedError as error:
-                self._price_error(error)
+                self._price_error(error, config_override)
                 if pinned_key or not key:
                     raise
                 await self._release_unbilled(config_override, reservation, error)
@@ -309,7 +338,7 @@ class OpenAICompatProvider(ChatCompletionsProvider):
                 )
                 continue
             except RateLimitError as error:
-                self._price_error(error)
+                self._price_error(error, config_override)
                 if pinned_key or not key:
                     raise
                 await self._release_unbilled(config_override, reservation, error)
@@ -319,9 +348,9 @@ class OpenAICompatProvider(ChatCompletionsProvider):
                 # A reply the server billed but this side could not use, such as content that
                 # is not a translation. Its tokens are charged at the configured prices; when
                 # it reported none, the hold stays because the call may have been billed.
-                self._price_error(error)
+                self._price_error(error, config_override)
                 if (
-                    self.prices_requests
+                    is_priced
                     and isinstance(error, InvalidResponseError)
                     and not error.tokens_used
                 ):
@@ -330,16 +359,21 @@ class OpenAICompatProvider(ChatCompletionsProvider):
             if key and not pinned_key:
                 # An override key is not in the ring, and the ring never sees it.
                 self.keys.mark_success(key, model_id, since=ticket)
-            if self.prices_requests:
-                cost = self._priced_cost(
-                    result.prompt_tokens, result.completion_tokens, result.total_tokens
+            if is_priced:
+                cost = priced_cost(
+                    price_in,
+                    price_out,
+                    result.prompt_tokens,
+                    result.completion_tokens,
+                    result.total_tokens,
                 )
                 if cost is None:
                     # Nothing says what the call used, so its hold stays: it may have been billed.
                     result.billing_unknown = True
                 else:
                     result.cost = cost
-            self._validate_and_warn_unchanged(batch.lines, result.translations)
+            if batch.task_mode != "transform":
+                self._validate_and_warn_unchanged(batch.lines, result.translations)
             return result
         raise self._no_key_left(model_id)
 

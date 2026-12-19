@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from subtitle_translator.backends.chat_completions import retry_after_of
+from subtitle_translator.backends.models_dev import lookup_model_pricing
 from subtitle_translator.backends.openai_compat import OpenAICompatProvider
 from subtitle_translator.core.backends import (
     BackendContext,
@@ -26,10 +27,12 @@ from subtitle_translator.core.backends import (
     Choice,
     Connection,
     FieldType,
+    ModelOverride,
     OpenedBackend,
     SettingField,
     TestOutcome,
     Validation,
+    clean_model_override,
     request_timeout_of,
 )
 from subtitle_translator.core.errors import (
@@ -180,6 +183,9 @@ class GeminiProvider(OpenAICompatProvider):
     def _output_ceiling(self, model_used: str) -> int | None:
         return GEMINI_OUTPUT_LIMITS.get(model_used.removeprefix("models/"))
 
+    def model_output_ceiling(self, model_id: str) -> int | None:
+        return self._output_ceiling(model_id)
+
     def _extra_payload(self, model, config):
         effort = reasoning_effort(model, self.reasoning)
         return {"reasoning_effort": effort} if effort else {}
@@ -263,7 +269,7 @@ def _keys(secrets: Mapping[str, Any]) -> list[str]:
 class GeminiBackendType(BackendType):
     type_id = "gemini"
     display_name = "Google Gemini"
-    endpoints = ("generativelanguage.googleapis.com",)
+    endpoints = ("generativelanguage.googleapis.com", "models.dev")
 
     def __init__(
         self, transport: httpx.AsyncBaseTransport | None = None, clock: Callable[[], float] = time.time
@@ -424,6 +430,63 @@ class GeminiBackendType(BackendType):
             model,
             size if isinstance(size, int) else GEMINI_DEFAULT_BATCH_SIZE,
         )
+
+    async def resolve_model_override(
+        self,
+        connection: Connection,
+        opened: OpenedBackend,
+        model_override: str,
+        *,
+        require_pricing: bool,
+    ) -> ModelOverride:
+        raw = clean_model_override(model_override, provider=self.type_id)
+        normalized = resolve_model(raw)
+        if not normalized:
+            raise InvalidConfigError(
+                "model_override must not be empty",
+                provider=self.type_id,
+                field_errors={"model_override": "must not be empty"},
+            )
+        if normalized == opened.model:
+            return ModelOverride(model=normalized, changed=False, pricing_known=True)
+        inp, outp, out_limit = await lookup_model_pricing(
+            "google", normalized, self._transport, self._clock
+        )
+        if inp is not None and outp is not None:
+            return ModelOverride(
+                model=normalized,
+                changed=True,
+                price_input=inp,
+                price_output=outp,
+                output_ceiling=out_limit,
+                pricing_known=True,
+            )
+        return ModelOverride(
+            model=normalized,
+            changed=True,
+            price_input=0.0,
+            price_output=0.0,
+            pricing_known=False,
+        )
+
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, object],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        normalized = resolve_model(model)
+        if not normalized:
+            return None
+        inp, outp, _ = await lookup_model_pricing(
+            "google", normalized, self._transport, self._clock
+        )
+        if inp is not None and outp is not None:
+            return inp, outp
+        return None
 
     async def test(
         self,

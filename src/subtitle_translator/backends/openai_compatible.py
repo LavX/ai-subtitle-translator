@@ -7,6 +7,8 @@ temperature that is dropped when a model refuses one, and how JSON mode is asked
 presets live here, so nothing they change reaches the Gemini back end on the shared client.
 """
 
+import ipaddress
+import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -20,6 +22,7 @@ from subtitle_translator.backends.models_dev import (
     choices_for_provider,
     enrich_live_models,
     fetch_models_dev,
+    lookup_model_pricing,
 )
 from subtitle_translator.backends.openai_compat import OpenAICompatProvider
 from subtitle_translator.core.backends import (
@@ -28,9 +31,11 @@ from subtitle_translator.core.backends import (
     Choice,
     Connection,
     FieldType,
+    ModelOverride,
     OpenedBackend,
     SettingField,
     Validation,
+    clean_model_override,
     request_timeout_of,
 )
 from subtitle_translator.core.errors import (
@@ -230,6 +235,59 @@ PRESETS = {
 DEFAULT_PRESET = "custom"
 DEFAULT_BATCH_SIZE = 100
 DEFAULT_MAX_TOKENS = 8000
+_LOCAL_PRESETS = frozenset({"lmstudio", "ollama", "llamacpp", "vllm"})
+_LOCAL_IP_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_DNS_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z", re.ASCII)
+
+
+def _is_local_base_url(url: str) -> bool:
+    """True only when url is a valid http(s) endpoint on RFC 6761 localhost, loopback, link-local,
+    RFC 1918, or RFC 4193 ULA space."""
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        return False
+    raw_host = parts.hostname.lower()
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    if host.endswith(".localhost"):
+        labels = host.split(".")
+        if "" in labels or len(host) > 253:
+            return False
+        return all(_DNS_LABEL_RE.match(label) is not None for label in labels)
+    if raw_host.endswith("."):
+        return False
+    try:
+        address = ipaddress.ip_address(raw_host)
+    except ValueError:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return (
+        address.is_loopback
+        or address.is_link_local
+        or any(address in network for network in _LOCAL_IP_NETWORKS)
+    )
 
 
 def _base_url(value: Any) -> tuple[str, str | None]:
@@ -395,7 +453,10 @@ class OpenAICompatibleBackendType(BackendType):
                 required=True,
                 destination=True,
                 help="Inside a container, localhost is the container itself: for a server on your "
-                "machine use its LAN address or host.docker.internal.",
+                "machine use its LAN address or host.docker.internal. Under a spend cap, local "
+                "presets reached via Docker Compose or LAN hostnames require localhost or an "
+                "explicit local IP literal for automatic zero-cost model overrides; otherwise "
+                "use the configured model with explicit prices.",
             ),
             SettingField(
                 "api_key",
@@ -558,6 +619,94 @@ class OpenAICompatibleBackendType(BackendType):
             settings["model"],
             settings["batch_size"],
         )
+
+    async def resolve_model_override(
+        self,
+        connection: Connection,
+        opened: OpenedBackend,
+        model_override: str,
+        *,
+        require_pricing: bool,
+    ) -> ModelOverride:
+        normalized = clean_model_override(model_override, provider=self.type_id)
+        if normalized == opened.model:
+            return ModelOverride(model=normalized, changed=False, pricing_known=True)
+        preset = PRESETS.get(
+            str(connection.settings.get("preset") or DEFAULT_PRESET), PRESETS[DEFAULT_PRESET]
+        )
+        if preset.models_dev_id is not None:
+            inp, outp, out_limit = await lookup_model_pricing(
+                preset.models_dev_id, normalized, self._transport, self._clock
+            )
+            if inp is not None and outp is not None:
+                return ModelOverride(
+                    model=normalized,
+                    changed=True,
+                    price_input=inp,
+                    price_output=outp,
+                    output_ceiling=out_limit,
+                    pricing_known=True,
+                )
+            return ModelOverride(
+                model=normalized,
+                changed=True,
+                price_input=0.0,
+                price_output=0.0,
+                pricing_known=False,
+            )
+        raw_base_url = connection.settings.get("base_url")
+        base_url = preset.base_url if raw_base_url in (None, "") else raw_base_url
+        price_in = float(getattr(opened.provider, "price_input", 0.0) or 0.0)
+        price_out = float(getattr(opened.provider, "price_output", 0.0) or 0.0)
+        if (
+            preset.id in _LOCAL_PRESETS
+            and price_in == 0.0
+            and price_out == 0.0
+            and _is_local_base_url(base_url)
+        ):
+            return ModelOverride(
+                model=normalized,
+                changed=True,
+                price_input=0.0,
+                price_output=0.0,
+                pricing_known=True,
+            )
+        return ModelOverride(
+            model=normalized,
+            changed=True,
+            price_input=0.0,
+            price_output=0.0,
+            pricing_known=False,
+        )
+
+    async def resolve_model_pricing(
+        self,
+        model: str,
+        settings: Mapping[str, Any],
+        context: BackendContext,
+        *,
+        default_price_input: float = 0.0,
+        default_price_output: float = 0.0,
+    ) -> tuple[float, float] | None:
+        preset_key = str(settings.get("preset") or DEFAULT_PRESET).strip().lower()
+        preset = PRESETS.get(preset_key, PRESETS[DEFAULT_PRESET])
+        if preset.models_dev_id is not None:
+            inp, outp, _ = await lookup_model_pricing(
+                preset.models_dev_id, model, self._transport, self._clock
+            )
+            if inp is not None and outp is not None:
+                return inp, outp
+            return None
+        raw_base_url = settings.get("base_url")
+        base_url = preset.base_url if raw_base_url in (None, "") else raw_base_url
+        if (
+            preset.id in _LOCAL_PRESETS
+            and default_price_input == 0.0
+            and default_price_output == 0.0
+            and _is_local_base_url(base_url)
+        ):
+            return 0.0, 0.0
+        return None
 
     async def options(self, field, settings, secrets, context) -> list[Choice]:
         """The models the server lists, or the models.dev catalog for cloud presets."""
