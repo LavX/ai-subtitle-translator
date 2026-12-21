@@ -139,6 +139,12 @@ def decode_secrets(backend, connection: Connection) -> Connection:
     return replace(connection, secrets=secrets)
 
 
+def prepare_connection(backend, connection: Connection) -> Connection:
+    """Decode plugin secrets and fill omitted manifest defaults for execution."""
+    prepared = decode_secrets(backend, connection)
+    return replace(prepared, settings=backend.apply_defaults(prepared.settings))
+
+
 def secret_fields(contract: "TranslatorContract") -> dict[str, set[str]]:
     result = {}
     for type_id in contract.registry.types():
@@ -332,7 +338,7 @@ class TranslatorContract:
                 "invalid_config", error.message, field_errors={error.field: error.message}
             ) from None
         backend = self._backend(connection.backend_type)
-        connection = decode_secrets(backend, connection)
+        connection = prepare_connection(backend, connection)
         raw_limits = config.get("limits")
         output_limit = (
             raw_limits.get("output_tokens") if isinstance(raw_limits, dict) else None
@@ -422,7 +428,7 @@ class TranslatorContract:
             raise ContractError(
                 "invalid_config", error.message, field_errors={error.field: error.message}
             ) from None
-        connection = decode_secrets(self._backend(connection.backend_type), connection)
+        connection = prepare_connection(self._backend(connection.backend_type), connection)
         if cancelled is not None and cancelled.is_set():
             raise ContractError("cancelled", "Bazarr+ cancelled this job before it started")
         context = context or BackendContext()
