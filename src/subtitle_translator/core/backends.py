@@ -249,6 +249,10 @@ class BackendType(ABC):
     def validate(self, settings: Mapping[str, Any], secrets: Mapping[str, Any]) -> Validation:
         """Normalize and check without a network call."""
 
+    def apply_defaults(self, settings: Mapping[str, Any]) -> dict[str, Any]:
+        """Materialize omitted manifest defaults for a plugin connection."""
+        return dict(settings)
+
     @abstractmethod
     def open(
         self, connection: Connection, base: CoreSettings, context: BackendContext

@@ -88,3 +88,6 @@ def test_the_smartfast_policy_is_declared_as_text_and_read_as_text():
     block = settings_block(TranslatorContract(PluginScope.builtin()))
     fields = {f["key"]: f for f in block["backend_types"]["openrouter"]["connection"]}
     assert fields["smart_fast"]["type"] == "text" and "maxPromptPrice" in fields["smart_fast"]["help"]
+    assert fields["model"]["default"] == "deepseek/deepseek-v4.1-flash-1214"
+    assert fields["reasoning"]["default"] == "low"
+    assert fields["routing"]["default"] == "smartfast"

@@ -492,7 +492,7 @@ async def test_test_disables_default_enabled_optional_reasoning_under_probe_budg
             "id": "c1",
             "type": "openrouter",
             "enabled": True,
-            "settings": {"model": "qwen/qwen3-next", "reasoning": "medium"},
+            "settings": {"model": "qwen/qwen3-next", "reasoning": "medium", "routing": "throughput"},
         },
         "limits": {"input_tokens": 4096, "output_tokens": 512},
     }
@@ -545,7 +545,7 @@ async def test_test_caps_openrouter_probe_when_connection_max_tokens_is_zero():
             "id": "c1",
             "type": "openrouter",
             "enabled": True,
-            "settings": {"model": "z-ai/glm-5.3-flash", "max_tokens": 0},
+            "settings": {"model": "z-ai/glm-5.3-flash", "max_tokens": 0, "routing": "throughput"},
         },
         "limits": {"input_tokens": 4096, "output_tokens": 512},
     }
@@ -594,3 +594,125 @@ async def test_test_caps_anthropic_probe_below_min_setting_without_invalid_confi
     )
     assert res["ok"] is True
     assert seen_bodies[0]["max_tokens"] == 128
+
+
+@pytest.mark.asyncio
+async def test_translate_applies_openrouter_defaults_for_omitted_fields_and_blocks_shortcut_override():
+    from subtitle_translator.backends.openrouter import OpenRouterProvider
+    from subtitle_translator.backends.openrouter_backend import OpenRouterBackendType
+
+    seen_endpoints: list[str] = []
+    seen_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/endpoints"):
+            seen_endpoints.append(request.url.path)
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": "deepseek/deepseek-v4.1-flash-1214",
+                        "endpoints": [
+                            {
+                                "provider_name": "DeepInfra",
+                                "tag": "deepinfra",
+                                "status": 0,
+                                "context_length": 131072,
+                                "max_completion_tokens": 32768,
+                                "pricing": {
+                                    "prompt": "0.000000034",
+                                    "completion": "0.0000006",
+                                    "request": "0",
+                                },
+                                "latency_last_30m": {"p50": 400},
+                                "throughput_last_30m": {"p50": 120},
+                                "supported_parameters": [
+                                    "temperature",
+                                    "max_tokens",
+                                    "reasoning",
+                                    "response_format",
+                                ],
+                            }
+                        ],
+                    }
+                },
+            )
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        source = json.loads(body["messages"][-1]["content"])
+        content = json.dumps(
+            {"translations": [{"index": line["index"], "content": "Szia."} for line in source]}
+        )
+        return httpx.Response(
+            200,
+            json={
+                "id": "gen-default",
+                "model": body["model"],
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60, "cost": 0.00001},
+            },
+        )
+
+    def factory(settings):
+        provider = OpenRouterProvider(settings)
+        provider._model_params_fetched = True
+        provider._model_params_cache["deepseek/deepseek-v4.1-flash-1214"] = [
+            "temperature",
+            "max_tokens",
+            "reasoning",
+            "response_format",
+        ]
+        provider._model_reasoning_cache["deepseek/deepseek-v4.1-flash-1214"] = {
+            "mandatory": False,
+            "default_enabled": False,
+            "supported_efforts": ["high", "medium", "low", "none"],
+            "default_effort": "low",
+        }
+        provider._model_max_output_cache["deepseek/deepseek-v4.1-flash-1214"] = 32768
+        provider._model_price_cache["deepseek/deepseek-v4.1-flash-1214"] = (0.000000034, 0.0000006)
+        provider._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://openrouter.ai/api/v1"
+        )
+        return provider
+
+    contract = contract_with(OpenRouterBackendType(provider_factory=factory))
+    req = {
+        "config": {
+            "settings": {},
+            "connection": {"id": "c-default", "type": "openrouter", "enabled": True, "settings": {}},
+        },
+        "secrets": {"api_key": "sk-or-test"},
+        "source": {"code": "en", "name": "English"},
+        "target": {"code": "hu", "name": "Hungarian"},
+        "lines": [{"position": 0, "text": "Hello"}],
+    }
+    out = await contract.translate(req, Holds())
+    assert out["model"] == "deepseek/deepseek-v4.1-flash-1214"
+    assert seen_endpoints == ["/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints"]
+    assert seen_bodies[0]["model"] == "deepseek/deepseek-v4.1-flash-1214"
+    assert seen_bodies[0]["reasoning"] == {"effort": "low"}
+    assert seen_bodies[0]["provider"]["only"] == ["deepinfra"]
+
+    # Explicit reasoning="disabled" still suppresses reasoning on the default model.
+    disabled_req = {
+        **req,
+        "config": {
+            "settings": {},
+            "connection": {
+                "id": "c-disabled",
+                "type": "openrouter",
+                "enabled": True,
+                "settings": {"reasoning": "disabled"},
+            },
+        },
+    }
+    await contract.translate(disabled_req, Holds())
+    assert seen_bodies[1]["reasoning"] == {"effort": "none"}
+
+    # A shortcut model_override against a default (omitted routing -> smartfast) connection is rejected upfront.
+    bad_override_req = {**req, "model_override": "openai/gpt-5:nitro"}
+    with pytest.raises(ContractError) as caught:
+        await contract.translate(bad_override_req, Holds())
+    assert caught.value.code == "invalid_config"
+    assert "model_override" in caught.value.field_errors
+    assert len(seen_bodies) == 2

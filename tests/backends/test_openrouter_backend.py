@@ -8,6 +8,8 @@ import pytest
 from subtitle_translator.backends.openrouter import OpenRouterProvider
 from subtitle_translator.backends.openrouter_backend import (
     OPENROUTER_DEFAULT_MODEL,
+    OPENROUTER_DEFAULT_REASONING,
+    OPENROUTER_DEFAULT_ROUTING,
     OpenRouterBackendType,
     resolve_model,
     settings_from_config,
@@ -64,6 +66,70 @@ def test_validate_normalizes_and_reports():
     assert ok.ok and ok.patch["model"] == "google/gemini-2.5-flash-lite" and ok.patch["deny_data_collection"] is False
     bad = backend.validate({"routing": "smartfast", "provider_order": ["a"], "parallel_batches": 99}, {})
     assert set(bad.errors) == {"api_key", "routing", "parallel_batches"}
+
+
+def test_openrouter_defaults_use_deepseek_v41_flash_smartfast_and_low_reasoning():
+    backend = OpenRouterBackendType()
+    fields = {spec.key: spec for spec in backend.fields()}
+    assert OPENROUTER_DEFAULT_MODEL == "deepseek/deepseek-v4.1-flash-1214"
+    assert OPENROUTER_DEFAULT_REASONING == "low"
+    assert OPENROUTER_DEFAULT_ROUTING == "smartfast"
+    assert fields["model"].default == "deepseek/deepseek-v4.1-flash-1214"
+    assert fields["reasoning"].default == "low"
+    assert fields["routing"].default == "smartfast"
+
+    validated = backend.validate({}, {"api_key": "k"})
+    assert validated.ok
+    assert validated.patch["model"] == "deepseek/deepseek-v4.1-flash-1214"
+    assert validated.patch["routing"] == "smartfast"
+    assert validated.patch["reasoning"] == "low"
+
+    blank_model = backend.validate({"model": "   "}, {"api_key": "k"})
+    assert blank_model.ok and blank_model.patch["model"] == "deepseek/deepseek-v4.1-flash-1214"
+
+    explicit = backend.validate({"reasoning": "disabled", "routing": "throughput"}, {"api_key": "k"})
+    assert explicit.ok
+    assert explicit.patch["reasoning"] == "disabled"
+    assert explicit.patch["routing"] == "throughput"
+
+    # Omitted routing stays compatible with legacy provider_order or :floor/:nitro shortcuts.
+    legacy_order = backend.validate({"provider_order": ["deepinfra"]}, {"api_key": "k"})
+    assert legacy_order.ok and legacy_order.patch["routing"] == "throughput"
+    legacy_suffix = backend.validate({"model": "foo/bar:floor"}, {"api_key": "k"})
+    assert legacy_suffix.ok and legacy_suffix.patch["routing"] == "throughput"
+
+    # Explicit smartfast still rejects conflicting shortcuts or provider_order.
+    bad_suffix = backend.validate({"model": "foo/bar:nitro", "routing": "smartfast"}, {"api_key": "k"})
+    assert set(bad_suffix.errors) == {"routing"}
+
+    # apply_defaults materializes plugin defaults without overriding explicit or legacy settings.
+    assert backend.apply_defaults({}) == {
+        "model": "deepseek/deepseek-v4.1-flash-1214",
+        "routing": "smartfast",
+        "reasoning": "low",
+    }
+    assert backend.apply_defaults({"model": "   ", "reasoning": ""}) == {
+        "model": "deepseek/deepseek-v4.1-flash-1214",
+        "routing": "smartfast",
+        "reasoning": "low",
+    }
+    assert backend.apply_defaults({"model": "foo/bar:floor", "reasoning": "disabled"}) == {
+        "model": "foo/bar:floor",
+        "routing": "throughput",
+        "reasoning": "disabled",
+    }
+    assert backend.apply_defaults({"provider_order": ["deepinfra"]})["routing"] == "throughput"
+
+    # Direct open() normalizes blank model without injecting reasoning/routing for standalone callers.
+    opened = backend.open(
+        Connection("or", "openrouter", settings={"model": "   "}, secrets={"api_key": "k"}),
+        CoreSettings(),
+        BackendContext(),
+    )
+    assert opened.model == "deepseek/deepseek-v4.1-flash-1214"
+    assert opened.config.model == "deepseek/deepseek-v4.1-flash-1214"
+    assert opened.config.reasoning is None
+    assert opened.config.provider is None
 
 
 def test_a_smartfast_policy_is_checked_without_the_key():
