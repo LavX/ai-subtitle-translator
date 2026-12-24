@@ -97,3 +97,52 @@ async def test_the_sync_content_translator_returns_the_source_for_a_line_the_mar
     )
     result = await translator.translate_content(request)
     assert [item.line for item in result.lines][0] == "l0"
+    assert result.success is False
+    assert result.missing_indices == [0]
+
+
+@pytest.mark.asyncio
+async def test_sync_content_and_file_routes_surface_partial_failure_fields(monkeypatch):
+    from subtitle_translator.core.errors import QuotaExhaustedError
+
+    monkeypatch.setattr(routes, "_auth_token", None)
+    monkeypatch.setattr(routes, "_crypto_key", None)
+    settings = Settings(_env_file=None, openrouter_api_key="server")
+    monkeypatch.setattr(routes, "get_settings", lambda: settings)
+
+    # First batch of 2 succeeds, second batch fails with quota exhaustion.
+    content_translator = EngineTranslator(runtime(ScriptedProvider(["ok", QuotaExhaustedError("quota")])))
+    monkeypatch.setattr(routes, "get_translator", AsyncMock(return_value=content_translator))
+    monkeypatch.setattr(routes, "get_runtime", AsyncMock(return_value=content_translator.runtime))
+    content_resp = TestClient(app).post(
+        "/api/v1/translate/content",
+        json={
+            "sourceLanguage": "en",
+            "targetLanguage": "hu",
+            "lines": [{"position": i, "line": f"Line {i}"} for i in range(4)],
+        },
+    )
+    assert content_resp.status_code == 200
+    content_data = content_resp.json()
+    assert content_data["partial"] is True
+    assert content_data["error"]
+    assert content_data["missingIndices"] == [2, 3]
+    assert [line["line"] for line in content_data["lines"]] == ["TLine 0", "TLine 1", "Line 2", "Line 3"]
+
+    file_translator = EngineTranslator(runtime(ScriptedProvider(["ok", QuotaExhaustedError("quota")])))
+    monkeypatch.setattr(routes, "get_translator", AsyncMock(return_value=file_translator))
+    monkeypatch.setattr(routes, "get_runtime", AsyncMock(return_value=file_translator.runtime))
+    srt = "".join(
+        f"{i + 1}\n00:00:0{i},000 --> 00:00:0{i},500\nLine {i}\n\n" for i in range(4)
+    )
+    file_resp = TestClient(app).post(
+        "/api/v1/translate/file",
+        json={"sourceLanguage": "en", "targetLanguage": "hu", "content": srt},
+    )
+    assert file_resp.status_code == 200
+    file_data = file_resp.json()
+    assert file_data["partial"] is True
+    assert file_data["error"]
+    assert file_data["missingIndices"] == [3, 4]
+    assert "TLine 0" in file_data["content"]
+    assert "Line 3" in file_data["content"]

@@ -92,7 +92,6 @@ line-length = 100
 target-version = "py313"
 exclude = [
     "tests/battle_royale_50_lines.py",
-    "tests/elimination_battle_royale.py",
     "src/subtitle_translator/_vendor/srt.py",
 ]
 

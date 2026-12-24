@@ -1,12 +1,102 @@
 """SRT file parsing and generation utilities."""
 
 import logging
+import re
 from dataclasses import dataclass, replace
 from datetime import timedelta
 
 from subtitle_translator._vendor import srt
 
 logger = logging.getLogger(__name__)
+
+_RLE = "\u202b"  # RIGHT-TO-LEFT EMBEDDING
+_PDF = "\u202c"  # POP DIRECTIONAL FORMATTING
+_HTML_TAG_RE = re.compile(r"<[^<>]+>")
+_TOKEN_RE = re.compile(r"(?:<[^<>]+>|[^\s<]+|<)+")
+_OPENING_TAG_ONLY_RE = re.compile(r"^(?:<(?!/)[^<>]+>)+$")
+_CLOSING_TAG_ONLY_RE = re.compile(r"^(?:</[^<>]+>)+$")
+
+
+def _visible_length(text: str) -> int:
+    """Character count excluding HTML tags and RTL directional markers."""
+    stripped = _HTML_TAG_RE.sub("", text)
+    return len(stripped.replace(_RLE, "").replace(_PDF, ""))
+
+
+def _has_outer_rtl_wrapper(line: str) -> bool:
+    """True when the entire line is wrapped in a single matching U+202B..U+202C pair."""
+    if not (line.startswith(_RLE) and line.endswith(_PDF)):
+        return False
+    depth = 0
+    for index, ch in enumerate(line):
+        if ch == _RLE:
+            depth += 1
+        elif ch == _PDF:
+            depth -= 1
+            if depth == 0 and index < len(line) - 1:
+                return False
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def _tokenize_line(line: str) -> list[str]:
+    """Split a subtitle line on whitespace without breaking inside <...> HTML tags."""
+    raw = _TOKEN_RE.findall(line)
+    tokens: list[str] = []
+    pending_prefix: list[str] = []
+    for token in raw:
+        if _OPENING_TAG_ONLY_RE.match(token):
+            pending_prefix.append(token)
+        elif _CLOSING_TAG_ONLY_RE.match(token) and tokens and not pending_prefix:
+            tokens[-1] = f"{tokens[-1]} {token}"
+        else:
+            if pending_prefix:
+                token = f"{' '.join(pending_prefix)} {token}"
+                pending_prefix.clear()
+            tokens.append(token)
+    if pending_prefix:
+        prefix = " ".join(pending_prefix)
+        if tokens:
+            tokens[-1] = f"{tokens[-1]} {prefix}"
+        else:
+            tokens.append(prefix)
+    return tokens
+
+
+def _wrap_single_line(line: str, max_chars_per_line: int) -> list[str]:
+    """Wrap one subtitle line while preserving all words, HTML tags, and RTL markers."""
+    wrapped_rtl = _has_outer_rtl_wrapper(line)
+    inner = line[1:-1] if wrapped_rtl else line
+
+    if _visible_length(inner) <= max_chars_per_line:
+        return [line]
+
+    tokens = _tokenize_line(inner)
+    if not tokens:
+        return [line]
+
+    lines: list[str] = []
+    current: list[str] = []
+    current_visible = 0
+
+    for token in tokens:
+        token_visible = _visible_length(token)
+        added_len = token_visible + (1 if current else 0)
+        if current and current_visible + added_len > max_chars_per_line:
+            lines.append(" ".join(current))
+            current = [token]
+            current_visible = token_visible
+        else:
+            current.append(token)
+            current_visible += added_len
+
+    if current:
+        lines.append(" ".join(current))
+
+    if wrapped_rtl:
+        return [f"{_RLE}{item}{_PDF}" for item in lines]
+    return lines
 
 
 @dataclass
@@ -209,49 +299,38 @@ class SRTParser:
         """
         Split subtitles that are too long into multiple lines.
 
+        Wraps lines exceeding ``max_chars_per_line`` visible characters without
+        dropping overflow lines, splitting inside HTML tags, or unbalancing
+        RTL U+202B/U+202C markers.
+
         Args:
             entries: List of SubtitleEntry objects
-            max_chars_per_line: Maximum characters per line
-            max_lines: Maximum number of lines per subtitle
+            max_chars_per_line: Maximum visible characters per line
+            max_lines: Soft preferred line count (overflow lines are preserved, never truncated)
 
         Returns:
-            List of SubtitleEntry objects with content split if needed
+            List of SubtitleEntry objects with content wrapped if needed
         """
+        if max_chars_per_line <= 0:
+            return list(entries)
+
         processed = []
         for entry in entries:
-            if len(entry.content) <= max_chars_per_line:
+            wrapped_lines: list[str] = []
+            for raw_line in entry.content.split("\n"):
+                wrapped_lines.extend(_wrap_single_line(raw_line, max_chars_per_line))
+
+            new_content = "\n".join(wrapped_lines)
+            if new_content == entry.content:
                 processed.append(entry)
                 continue
-
-            # Split into words and rebuild with line breaks
-            words = entry.content.replace("\n", " ").split()
-            lines = []
-            current_line = []
-            current_length = 0
-
-            for word in words:
-                word_len = len(word) + (1 if current_line else 0)
-                if current_length + word_len <= max_chars_per_line:
-                    current_line.append(word)
-                    current_length += word_len
-                else:
-                    if current_line:
-                        lines.append(" ".join(current_line))
-                    current_line = [word]
-                    current_length = len(word)
-
-            if current_line:
-                lines.append(" ".join(current_line))
-
-            # Limit to max_lines
-            lines = lines[:max_lines]
 
             processed.append(
                 SubtitleEntry(
                     index=entry.index,
                     start=entry.start,
                     end=entry.end,
-                    content="\n".join(lines),
+                    content=new_content,
                     proprietary=entry.proprietary,
                 )
             )

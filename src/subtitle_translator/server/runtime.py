@@ -347,12 +347,19 @@ class EngineTranslator:
                 lines=out, model_used=result.model_used, tokens_used=result.tokens
             )
         if result.status == "partial":
+            missing = [line.position for line in result.lines if line.position not in result.done]
+            error_msg = (
+                f"Partial failure: {result.error}"
+                if result.error
+                else "Partial failure: some lines were not translated"
+            )
             return ContentTranslationResult(
                 lines=out,
                 model_used=result.model_used,
                 tokens_used=result.tokens,
                 success=False,
-                error=f"Partial failure: {result.error}",
+                error=error_msg,
+                missing_indices=missing or None,
             )
         return ContentTranslationResult(
             lines=[],
@@ -427,13 +434,20 @@ class EngineTranslator:
                     tokens_used=result.tokens,
                     subtitle_count=len(entries),
                 )
+            missing = [line.position for line in result.lines if line.position not in result.done]
+            error_msg = (
+                f"Partial failure: {result.error}"
+                if result.error
+                else "Partial failure: some subtitles were not translated"
+            )
             return FileTranslationResult(
                 content=parser.compose(translated),
                 model_used=result.model_used,
                 tokens_used=result.tokens,
                 subtitle_count=len(entries),
                 success=False,
-                error=f"Partial failure: {result.error}",
+                error=error_msg,
+                missing_indices=missing or None,
             )
         except Exception as error:  # noqa: BLE001 - reported to the caller as 2.1.1 reported it
             logger.exception("File translation failed: %s", error)

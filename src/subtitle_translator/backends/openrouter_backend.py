@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from subtitle_translator.backends.openrouter import (
+    OPENROUTER_DEFAULT_MODEL,
     ROUTING_SUFFIXES,
     OpenRouterProvider,
     split_routing_suffix,
@@ -36,7 +37,6 @@ from subtitle_translator.core.settings import CoreSettings
 
 logger = logging.getLogger(__name__)
 
-OPENROUTER_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 OPENROUTER_DEFAULT_REASONING = "low"
 OPENROUTER_DEFAULT_ROUTING = "smartfast"
 # Carried over from Bazarr+ (bazarr/app/config.py RETIRED_OPENROUTER_MODELS), plus the retired
@@ -333,6 +333,25 @@ class OpenRouterBackendType(BackendType):
                 provider=self.type_id,
                 field_errors={"smart_fast": str(error).splitlines()[0]},
             ) from None
+        raw_reasoning = connection.settings.get("reasoning")
+        if (
+            config.reasoning is not None
+            and raw_reasoning == OPENROUTER_DEFAULT_REASONING
+            and not isinstance(raw_reasoning, dict)
+        ):
+            config._reasoning_is_default = True
+        if (
+            config.provider is not None
+            and config.provider.sort == "smartfast"
+            and (
+                config.provider.smart_fast is None
+                or not (
+                    {"maxPromptPrice", "maxCompletionPrice"}
+                    & config.provider.smart_fast.model_fields_set
+                )
+            )
+        ):
+            config._relax_default_smartfast_caps = True
         budget = settings.get("max_tokens")
         core = base.model_copy(
             update={

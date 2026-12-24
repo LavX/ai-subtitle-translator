@@ -759,3 +759,187 @@ async def test_test_caps_priced_gemini_probe_and_minimizes_reasoning():
     assert seen_bodies[0]["reasoning_effort"] == "low"
     reserved = [ev[1] for ev in sink.events if ev[0] == "reserve"]
     assert len(reserved) == 1 and reserved[0] <= 0.002
+
+
+@pytest.mark.asyncio
+async def test_non_default_model_relaxes_default_smartfast_price_cap_and_handles_missing_low_effort():
+    from subtitle_translator.backends.openrouter import OpenRouterProvider
+    from subtitle_translator.backends.openrouter_backend import OpenRouterBackendType
+
+    seen_bodies: list[dict] = []
+
+    def make_endpoint(tag: str, prompt_per_m: float, completion_per_m: float, throughput: int = 80):
+        return {
+            "provider_name": tag.title(),
+            "tag": tag,
+            "status": 0,
+            "context_length": 200000,
+            "max_completion_tokens": 16384,
+            "pricing": {
+                "prompt": str(prompt_per_m / 1_000_000),
+                "completion": str(completion_per_m / 1_000_000),
+                "request": "0",
+            },
+            "latency_last_30m": {"p50": 400},
+            "throughput_last_30m": {"p50": throughput},
+            "supported_parameters": ["temperature", "max_tokens", "reasoning", "response_format"],
+        }
+
+    endpoints_by_model = {
+        "anthropic/claude-sonnet-4.5": [
+            make_endpoint("anthropic", 3.0, 15.0, throughput=90),
+            # 5x price outlier must still be excluded by SmartFast's outlier filter.
+            make_endpoint("outlier", 15.0, 75.0, throughput=200),
+        ],
+        "reasoning/optional-no-low": [make_endpoint("prov-a", 2.0, 8.0)],
+        "reasoning/mandatory-no-low": [make_endpoint("prov-b", 2.0, 8.0)],
+        "deepseek/deepseek-v4.1-flash-1214": [make_endpoint("overpriced-default", 5.0, 20.0)],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/endpoints"):
+            model_id = request.url.path.removeprefix("/api/v1/models/").removesuffix("/endpoints")
+            return httpx.Response(
+                200,
+                json={"data": {"id": model_id, "endpoints": endpoints_by_model[model_id]}},
+            )
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        source = json.loads(body["messages"][-1]["content"])
+        content = json.dumps(
+            {"translations": [{"index": line["index"], "content": "Szia."} for line in source]}
+        )
+        return httpx.Response(
+            200,
+            json={
+                "id": "gen-non-default",
+                "model": body["model"],
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60, "cost": 0.001},
+            },
+        )
+
+    def factory(settings):
+        provider = OpenRouterProvider(settings)
+        provider._model_params_fetched = True
+        for model_id in endpoints_by_model:
+            provider._model_params_cache[model_id] = [
+                "temperature",
+                "max_tokens",
+                "reasoning",
+                "response_format",
+            ]
+            provider._model_max_output_cache[model_id] = 16384
+        provider._model_price_cache["anthropic/claude-sonnet-4.5"] = (3e-6, 15e-6)
+        provider._model_price_cache["reasoning/optional-no-low"] = (2e-6, 8e-6)
+        provider._model_price_cache["reasoning/mandatory-no-low"] = (2e-6, 8e-6)
+        provider._model_price_cache["deepseek/deepseek-v4.1-flash-1214"] = (5e-6, 20e-6)
+        provider._model_reasoning_cache["anthropic/claude-sonnet-4.5"] = {
+            "mandatory": False,
+            "supported_efforts": ["high", "medium", "low"],
+        }
+        provider._model_reasoning_cache["reasoning/optional-no-low"] = {
+            "mandatory": False,
+            "supported_efforts": ["high", "medium"],
+        }
+        provider._model_reasoning_cache["reasoning/mandatory-no-low"] = {
+            "mandatory": True,
+            "supported_efforts": ["medium", "high"],
+        }
+        provider._model_reasoning_cache["deepseek/deepseek-v4.1-flash-1214"] = {
+            "mandatory": False,
+            "supported_efforts": ["high", "medium", "low", "none"],
+        }
+        provider._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://openrouter.ai/api/v1"
+        )
+        return provider
+
+    contract = contract_with(OpenRouterBackendType(provider_factory=factory))
+
+    def make_req(conn_id: str, settings_dict: dict, **extra):
+        return {
+            "config": {
+                "settings": {},
+                "connection": {
+                    "id": conn_id,
+                    "type": "openrouter",
+                    "enabled": True,
+                    "settings": settings_dict,
+                },
+            },
+            "secrets": {"api_key": "sk-or-test"},
+            "source": {"code": "en", "name": "English"},
+            "target": {"code": "hu", "name": "Hungarian"},
+            "lines": [{"position": 0, "text": "Hello"}],
+            **extra,
+        }
+
+    # 1. Non-default expensive model without explicit smart_fast caps succeeds and keeps outlier filtering.
+    out = await contract.translate(make_req("c-sonnet", {"model": "anthropic/claude-sonnet-4.5"}), Holds())
+    assert out["status"] == "complete"
+    assert seen_bodies[-1]["provider"]["only"] == ["anthropic"]
+    max_price = {k: float(v) for k, v in seen_bodies[-1]["provider"]["max_price"].items()}
+    assert max_price == {"prompt": 3.0, "completion": 15.0, "request": 0.0}
+
+    # 2. Same non-default model with an active spend-cap budget also succeeds (bounded to catalog price).
+    out_budget = await contract.translate(
+        make_req("c-sonnet-budget", {"model": "anthropic/claude-sonnet-4.5"}, budget=1.0), Holds()
+    )
+    assert out_budget["status"] == "complete"
+    assert seen_bodies[-1]["provider"]["only"] == ["anthropic"]
+
+    # 3. Model override onto an expensive non-default model on a default connection also works.
+    out_override = await contract.translate(
+        make_req("c-override", {}, model_override="anthropic/claude-sonnet-4.5"), Holds()
+    )
+    assert out_override["status"] == "complete"
+    assert seen_bodies[-1]["model"] == "anthropic/claude-sonnet-4.5"
+    assert seen_bodies[-1]["provider"]["only"] == ["anthropic"]
+
+    # 4. Explicit user smart_fast price cap is still strictly enforced.
+    with pytest.raises(ContractError) as capped:
+        await contract.translate(
+            make_req(
+                "c-sonnet-capped",
+                {
+                    "model": "anthropic/claude-sonnet-4.5",
+                    "routing": "smartfast",
+                    "smart_fast": '{"maxPromptPrice": 1, "maxCompletionPrice": 3}',
+                },
+            ),
+            Holds(),
+        )
+    assert capped.value.code == "invalid_config"
+
+    # 5. The default model itself still enforces the strict $1/$3 SmartFast ceiling.
+    with pytest.raises(ContractError) as default_capped:
+        await contract.translate(make_req("c-default-overpriced", {}), Holds())
+    assert default_capped.value.code == "invalid_config"
+
+    # 6. Optional-reasoning model omitting "low" gracefully omits default reasoning (and restores json_object).
+    out_opt = await contract.translate(
+        make_req("c-opt-no-low", {"model": "reasoning/optional-no-low"}), Holds()
+    )
+    assert out_opt["status"] == "complete"
+    assert "reasoning" not in seen_bodies[-1]
+    assert seen_bodies[-1]["response_format"] == {"type": "json_object"}
+
+    # 7. Mandatory-reasoning model omitting "low" downgrades default reasoning to lowest supported effort.
+    out_mand = await contract.translate(
+        make_req("c-mand-no-low", {"model": "reasoning/mandatory-no-low"}), Holds()
+    )
+    assert out_mand["status"] == "complete"
+    assert seen_bodies[-1]["reasoning"] == {"effort": "medium"}
+
+    # 8. Explicit non-default reasoning effort ("xhigh") still fails non-retryably when unsupported.
+    with pytest.raises(ContractError) as explicit_bad:
+        await contract.translate(
+            make_req(
+                "c-explicit-bad",
+                {"model": "reasoning/optional-no-low", "reasoning": "xhigh"},
+            ),
+            Holds(),
+        )
+    assert "not supported" in explicit_bad.value.message
+

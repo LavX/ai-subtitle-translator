@@ -30,6 +30,19 @@ class TranslateContentResponse(BaseModel):
     tokens_used: int | None = Field(
         default=None, alias="tokensUsed", description="Total tokens consumed (if available)"
     )
+    partial: bool = Field(
+        default=False,
+        description="True when some subtitle lines were not translated and kept their source text",
+    )
+    error: str | None = Field(
+        default=None,
+        description="Error summary when the translation is partial",
+    )
+    missing_indices: list[int] | None = Field(
+        default=None,
+        alias="missingIndices",
+        description="Positions of lines that were not translated",
+    )
 
 
 class TranslateFileRequest(BaseModel):
@@ -97,6 +110,19 @@ class TranslateFileResponse(BaseModel):
     )
     subtitle_count: int = Field(
         ..., alias="subtitleCount", description="Number of subtitles translated"
+    )
+    partial: bool = Field(
+        default=False,
+        description="True when some subtitles were not translated and kept their source text",
+    )
+    error: str | None = Field(
+        default=None,
+        description="Error summary when the translation is partial",
+    )
+    missing_indices: list[int] | None = Field(
+        default=None,
+        alias="missingIndices",
+        description="Indices of subtitles that were not translated",
     )
 
 
