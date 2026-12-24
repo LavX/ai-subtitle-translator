@@ -431,6 +431,7 @@ The table lists application defaults. For manual runs, most settings load from e
 | `GEMINI_KEY_PROJECTS` | *(empty)* | The Google Cloud project of each key, in the same order, so keys from one project share its limits |
 | `GEMINI_MODEL` | `gemini-3.6-flash` | Gemini model |
 | `GEMINI_BATCH_SIZE` | `300` | Max subtitle lines per Gemini batch |
+| `GEMINI_MAX_TOKENS` | `0` | Output token budget per Gemini request; `0` sends no budget and uses the model's published output ceiling |
 | `GEMINI_REASONING` | `disabled` | Gemini reasoning mode |
 | `GEMINI_PRICE_INPUT` | `0` | USD per million input tokens; `0` reports usage with no cost and holds nothing |
 | `GEMINI_PRICE_OUTPUT` | `0` | USD per million output tokens |

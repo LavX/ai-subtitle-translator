@@ -218,12 +218,16 @@ def test_an_openai_compatible_server_is_configured_from_its_environment():
 def test_the_gemini_connection_carries_its_prices():
     registry = BackendRegistry.discover(BackendScope.builtin())
     priced = build_connections(
-        settings(gemini_api_keys="k", gemini_price_input=1.5, gemini_price_output=3.0), registry, environ={}
+        settings(gemini_api_keys="k", gemini_price_input=1.5, gemini_price_output=3.0, gemini_max_tokens=16000),
+        registry,
+        environ={},
     )
     gemini = next(c for c in priced if c.id == "gemini")
     assert (gemini.settings["price_input_per_million"], gemini.settings["price_output_per_million"]) == (1.5, 3.0)
+    assert gemini.settings["max_tokens"] == 16000
     default = next(c for c in build_connections(settings(gemini_api_keys="k"), registry, environ={}) if c.id == "gemini")
     assert (default.settings["price_input_per_million"], default.settings["price_output_per_million"]) == (0.0, 0.0)
+    assert default.settings["max_tokens"] == 0
 
 
 def test_a_keyless_request_with_routing_leaves_the_servers_data_retention_option_alone():

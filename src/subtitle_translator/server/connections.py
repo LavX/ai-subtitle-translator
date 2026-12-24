@@ -137,6 +137,7 @@ def build_connections(
                     settings={
                         "model": settings.gemini_model,
                         "batch_size": settings.gemini_batch_size,
+                        "max_tokens": settings.gemini_max_tokens,
                         "reasoning": settings.gemini_reasoning,
                         "price_input_per_million": settings.gemini_price_input,
                         "price_output_per_million": settings.gemini_price_output,

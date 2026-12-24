@@ -342,6 +342,7 @@ class OpenAICompatibleServerProvider(OpenAICompatProvider):
         price_output: float = 0.0,
         settings: CoreSettings | None = None,
         client: httpx.AsyncClient | None = None,
+        catalog_transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], float] = time.time,
         name: str = "openai_compatible",
     ) -> None:
@@ -363,12 +364,27 @@ class OpenAICompatibleServerProvider(OpenAICompatProvider):
             **{name: (name,) for name in preset.relaxable},
         }
         self.max_output_tokens = max_output_tokens
+        if catalog_transport is None and client is not None:
+            client_transport = getattr(client, "_transport", None)
+            if client_transport is not None and not isinstance(
+                client_transport, httpx.AsyncHTTPTransport
+            ):
+                catalog_transport = client_transport
+        self._catalog_transport = catalog_transport
         self._rejected: dict[str, set[str]] = {}
 
     def adopt_state(self, earlier) -> None:
         super().adopt_state(earlier)
         if isinstance(earlier, OpenAICompatibleServerProvider):
             self._rejected = earlier._rejected
+
+    async def _resolve_output_ceiling(self, model: str) -> int | None:
+        if self.preset.models_dev_id is None:
+            return None
+        _, _, out_limit = await lookup_model_pricing(
+            self.preset.models_dev_id, model, self._catalog_transport, self._clock
+        )
+        return out_limit
 
     def _extra_payload(self, model: str, config) -> dict[str, Any]:
         extra: dict[str, Any] = {}
@@ -379,7 +395,16 @@ class OpenAICompatibleServerProvider(OpenAICompatProvider):
             limit = min(self.max_output_tokens, cap) if self.max_output_tokens > 0 else cap
         else:
             limit = self.max_output_tokens
-        if limit:
+        if limit > 0:
+            override_ceiling = (
+                getattr(config, "_output_ceiling_override", None) if config is not None else None
+            )
+            if (
+                isinstance(override_ceiling, int)
+                and not isinstance(override_ceiling, bool)
+                and override_ceiling > 0
+            ):
+                limit = min(limit, override_ceiling)
             extra[self.preset.output_limit] = limit
         return extra
 
@@ -587,6 +612,7 @@ class OpenAICompatibleBackendType(BackendType):
             price_output=float(settings.get("price_output_per_million", 0.0)),
             settings=base,
             client=self._client(base, settings["base_url"]),
+            catalog_transport=self._transport,
             clock=self._clock,
         )
 

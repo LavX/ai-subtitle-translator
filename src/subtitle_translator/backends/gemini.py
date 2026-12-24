@@ -50,6 +50,7 @@ from subtitle_translator.core.usage import UsageMeter
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 GEMINI_DEFAULT_MODEL = "gemini-3.6-flash"
 GEMINI_DEFAULT_BATCH_SIZE = 300
+GEMINI_DEFAULT_MAX_TOKENS = 0
 PACIFIC = ZoneInfo("America/Los_Angeles")
 
 # Google's deprecations page, read 2026-09-24: shut-down model -> listed replacement.
@@ -67,15 +68,64 @@ REASONING_CHOICES = ("disabled", "low", "medium", "high")
 _THINKING_ALWAYS_ON = re.compile(r"^gemini-(3|2\.5-pro)")
 _NOT_FOR_TEXT = ("embedding", "tts", "image", "live", "aqa", "veo", "imagen", "lyria")
 
-# Published output-token ceilings, so a priced request can be held at its worst case. A model
-# this map does not know has no known bound, and a priced request to it is refused only when
-# the attempt carries a budget.
+# Published output-token ceilings, so a priced request can be held at its worst case. Models
+# outside this map fall back to the known 2.0/2.5/3.x text-model family rules below, then to
+# the models.dev catalog. A model none of those know has no known bound, and a priced request
+# to it is refused when a budget is active unless max_tokens is set.
 GEMINI_OUTPUT_LIMITS = {
     "gemini-2.0-flash": 8192,
+    "gemini-2.0-flash-001": 8192,
+    "gemini-2.0-flash-lite": 8192,
+    "gemini-2.0-flash-lite-001": 8192,
     "gemini-2.5-flash": 65536,
+    "gemini-2.5-flash-lite": 65536,
     "gemini-2.5-pro": 65536,
+    "gemini-3-flash-preview": 65536,
+    "gemini-3-pro-preview": 65536,
+    "gemini-3.1-flash-lite": 65536,
+    "gemini-3.1-pro-preview": 65536,
+    "gemini-3.1-pro-preview-customtools": 65536,
+    "gemini-3.5-flash": 65536,
+    "gemini-3.5-flash-lite": 65536,
     "gemini-3.6-flash": 65536,
+    "gemini-3.7-flash": 65536,
+    "gemini-3.8-flash": 65536,
+    "gemini-4-argon": 32768,
+    "gemini-4-carbon": 65536,
+    "gemini-4-hydrogen": 65536,
+    "gemini-4-neon": 65536,
+    "gemini-helium": 65536,
+    "gemini-flash-latest": 65536,
+    "gemini-flash-lite-latest": 65536,
+    "gemini-pro-latest": 65536,
 }
+
+_GEMINI_20_TEXT_RE = re.compile(
+    r"^gemini-2\.0-flash(?:-lite)?(?:-(?:\d{3}|exp|preview|latest)(?:-[a-z0-9-]+)?)?$"
+)
+_GEMINI_25_3X_TEXT_RE = re.compile(
+    r"^gemini-(?:2\.5|3(?:\.\d+)?)-(?:flash(?:-lite)?|pro)"
+    r"(?:-(?:\d{3}|exp|preview|latest|customtools)(?:-[a-z0-9-]+)?)?$"
+)
+
+
+def _gemini_output_limit(model_used: str) -> int | None:
+    bare = (model_used or "").strip().removeprefix("models/")
+    if not bare:
+        return None
+    if bare in GEMINI_OUTPUT_LIMITS:
+        return GEMINI_OUTPUT_LIMITS[bare]
+    mapped = RETIRED_GEMINI_MODELS.get(bare)
+    if mapped and mapped in GEMINI_OUTPUT_LIMITS:
+        return GEMINI_OUTPUT_LIMITS[mapped]
+    lower = bare.lower()
+    if any(word in lower for word in _NOT_FOR_TEXT):
+        return None
+    if _GEMINI_20_TEXT_RE.match(lower):
+        return 8192
+    if _GEMINI_25_3X_TEXT_RE.match(lower):
+        return 65536
+    return None
 
 
 def next_pacific_midnight(now: float) -> float:
@@ -159,10 +209,12 @@ class GeminiProvider(OpenAICompatProvider):
         key_projects=(),
         model: str,
         reasoning: str = "disabled",
+        max_output_tokens: int = GEMINI_DEFAULT_MAX_TOKENS,
         price_input: float = 0.0,
         price_output: float = 0.0,
         settings: CoreSettings | None = None,
         client: httpx.AsyncClient | None = None,
+        catalog_transport: httpx.AsyncBaseTransport | None = None,
         base_url: str = GEMINI_BASE_URL,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -179,16 +231,64 @@ class GeminiProvider(OpenAICompatProvider):
             price_output=price_output,
         )
         self.reasoning = reasoning
+        self.max_output_tokens = max_output_tokens
+        if catalog_transport is None and client is not None:
+            client_transport = getattr(client, "_transport", None)
+            if client_transport is not None and not isinstance(
+                client_transport, httpx.AsyncHTTPTransport
+            ):
+                catalog_transport = client_transport
+        self._catalog_transport = catalog_transport
 
     def _output_ceiling(self, model_used: str) -> int | None:
-        return GEMINI_OUTPUT_LIMITS.get(model_used.removeprefix("models/"))
+        bare = model_used.removeprefix("models/")
+        ceiling = _gemini_output_limit(bare)
+        if ceiling is not None:
+            return ceiling
+        return self._resolved_output_ceilings.get(bare) or self._resolved_output_ceilings.get(
+            model_used
+        )
 
     def model_output_ceiling(self, model_id: str) -> int | None:
         return self._output_ceiling(model_id)
 
+    async def _resolve_output_ceiling(self, model: str) -> int | None:
+        bare = model.removeprefix("models/")
+        _, _, out_limit = await lookup_model_pricing(
+            "google", bare, self._catalog_transport, self._clock
+        )
+        if isinstance(out_limit, int) and not isinstance(out_limit, bool) and out_limit > 0:
+            self._resolved_output_ceilings[bare] = out_limit
+            return out_limit
+        return None
+
     def _extra_payload(self, model, config):
-        effort = reasoning_effort(model, self.reasoning)
-        return {"reasoning_effort": effort} if effort else {}
+        extra: dict[str, Any] = {}
+        reasoning_setting = (
+            "disabled"
+            if config is not None and getattr(config, "_minimize_reasoning", False)
+            else self.reasoning
+        )
+        effort = reasoning_effort(model, reasoning_setting)
+        if effort:
+            extra["reasoning_effort"] = effort
+        cap = getattr(config, "_max_output_tokens_cap", None) if config is not None else None
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+            limit = min(self.max_output_tokens, cap) if self.max_output_tokens > 0 else cap
+        else:
+            limit = self.max_output_tokens
+        if limit > 0:
+            override_ceiling = (
+                getattr(config, "_output_ceiling_override", None) if config is not None else None
+            )
+            if (
+                isinstance(override_ceiling, int)
+                and not isinstance(override_ceiling, bool)
+                and override_ceiling > 0
+            ):
+                limit = min(limit, override_ceiling)
+            extra["max_tokens"] = limit
+        return extra
 
     def classify(self, response: httpx.Response, model: str) -> TranslationProviderError | None:
         code = response.status_code
@@ -314,6 +414,15 @@ class GeminiBackendType(BackendType):
                 maximum=500,
             ),
             SettingField(
+                "max_tokens",
+                FieldType.INTEGER,
+                "Output budget per request",
+                default=GEMINI_DEFAULT_MAX_TOKENS,
+                minimum=0,
+                maximum=200000,
+                help="0 sends no budget and uses the model's published output ceiling. Set a positive limit to cap worst-case holds or use unlisted priced models.",
+            ),
+            SettingField(
                 "price_input_per_million",
                 FieldType.NUMBER,
                 "Input price (USD per 1M tokens)",
@@ -355,6 +464,15 @@ class GeminiBackendType(BackendType):
             errors["batch_size"] = "Lines per request is a whole number from 10 to 500"
         else:
             patch["batch_size"] = size
+        max_tokens = settings.get("max_tokens", GEMINI_DEFAULT_MAX_TOKENS)
+        if (
+            isinstance(max_tokens, bool)
+            or not isinstance(max_tokens, int)
+            or not 0 <= max_tokens <= 200000
+        ):
+            errors["max_tokens"] = "Output budget is a whole number from 0 to 200000"
+        else:
+            patch["max_tokens"] = max_tokens
         for key, label in (("price_input_per_million", "Input price"), ("price_output_per_million", "Output price")):
             value = settings.get(key, 0.0)
             try:
@@ -404,16 +522,29 @@ class GeminiBackendType(BackendType):
                     provider=self.type_id,
                     field_errors={key: f"{label} is a number from 0 to 100000"},
                 ) from None
+        max_tokens = settings.get("max_tokens", GEMINI_DEFAULT_MAX_TOKENS)
+        if (
+            isinstance(max_tokens, bool)
+            or not isinstance(max_tokens, int)
+            or not 0 <= max_tokens <= 200000
+        ):
+            raise InvalidConfigError(
+                "The Gemini connection is not complete",
+                provider=self.type_id,
+                field_errors={"max_tokens": "Output budget is a whole number from 0 to 200000"},
+            )
         model = resolve_model(str(settings.get("model") or GEMINI_DEFAULT_MODEL))
         provider = GeminiProvider(
             _keys(connection.secrets),
             key_projects=_labels(settings),
             model=model,
             reasoning=str(settings.get("reasoning") or "disabled"),
+            max_output_tokens=max_tokens,
             price_input=prices["price_input_per_million"],
             price_output=prices["price_output_per_million"],
             settings=base,
             client=self._client(base),
+            catalog_transport=self._transport,
             clock=self._clock,
         )
         config = TranslationConfig(

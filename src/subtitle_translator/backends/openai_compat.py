@@ -31,6 +31,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
 class OpenAICompatProvider(ChatCompletionsProvider):
     error_label = "Endpoint"
     debug_logger = logging.getLogger(f"{__name__}.debug")
@@ -62,10 +68,13 @@ class OpenAICompatProvider(ChatCompletionsProvider):
         self.price_input = price_input
         self.price_output = price_output
         self.prices_requests = price_input > 0 or price_output > 0
+        self._resolved_output_ceilings: dict[str, int] = {}
 
     def adopt_state(self, earlier) -> None:
-        if isinstance(earlier, OpenAICompatProvider) and len(earlier.keys) == len(self.keys):
-            self.keys = earlier.keys
+        if isinstance(earlier, OpenAICompatProvider):
+            if len(earlier.keys) == len(self.keys):
+                self.keys = earlier.keys
+            self._resolved_output_ceilings = dict(earlier._resolved_output_ceilings)
     @property
     def provider_name(self) -> str:
         return self._name
@@ -129,13 +138,20 @@ class OpenAICompatProvider(ChatCompletionsProvider):
             return float(override[0]), float(override[1])
         return self.price_input, self.price_output
 
+    async def _resolve_output_ceiling(self, model: str) -> int | None:
+        """Resolve an output ceiling asynchronously when no request limit or static ceiling applies."""
+        return None
+
     def _output_limit(self, model: str, payload: dict[str, Any]) -> int | None:
         """The request's own output limit, or the model's ceiling when it carries none."""
         for key in ("max_tokens", "max_completion_tokens"):
-            value = payload.get(key)
-            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            value = _positive_int(payload.get(key))
+            if value is not None:
                 return value
-        return self._output_ceiling(model)
+        ceiling = _positive_int(self._output_ceiling(model))
+        if ceiling is not None:
+            return ceiling
+        return self._resolved_output_ceilings.get(model)
 
     def _worst_case(
         self, model: str, payload: dict[str, Any], config: Optional["TranslationConfig"]
@@ -146,15 +162,23 @@ class OpenAICompatProvider(ChatCompletionsProvider):
         is refused rather than sent unbounded; without a budget it goes out as before.
         """
         price_in, price_out = self._effective_prices(config)
-        limit = self._output_limit(model, payload)
-        if limit is None and config is not None:
-            override_ceiling = getattr(config, "_output_ceiling_override", None)
-            if (
-                isinstance(override_ceiling, int)
-                and not isinstance(override_ceiling, bool)
-                and override_ceiling > 0
-            ):
-                limit = override_ceiling
+        request_limit = next(
+            (
+                v
+                for key in ("max_tokens", "max_completion_tokens")
+                if (v := _positive_int(payload.get(key))) is not None
+            ),
+            None,
+        )
+        override_ceiling = (
+            _positive_int(getattr(config, "_output_ceiling_override", None))
+            if config is not None
+            else None
+        )
+        if request_limit is None and override_ceiling is not None:
+            limit: int | None = override_ceiling
+        else:
+            limit = self._output_limit(model, payload)
         meter = getattr(config, "_usage_meter", None)
         if limit is None and price_out > 0 and meter is not None and meter.budget is not None:
             is_override = bool(
@@ -255,6 +279,17 @@ class OpenAICompatProvider(ChatCompletionsProvider):
         payload = self._payload(batch, model_id, temperature, config_override)
         price_in, price_out = self._effective_prices(config_override)
         is_priced = price_in > 0 or price_out > 0
+        meter = getattr(config_override, "_usage_meter", None)
+        if (
+            price_out > 0
+            and meter is not None
+            and meter.budget is not None
+            and _positive_int(getattr(config_override, "_output_ceiling_override", None)) is None
+            and self._output_limit(model_id, payload) is None
+        ):
+            resolved_ceiling = _positive_int(await self._resolve_output_ceiling(model_id))
+            if resolved_ceiling is not None:
+                self._resolved_output_ceilings[model_id] = resolved_ceiling
         pinned_key = (
             config_override.api_key if config_override and config_override.api_key else None
         )
@@ -320,7 +355,11 @@ class OpenAICompatProvider(ChatCompletionsProvider):
                     # Whatever the classifier decides, the reply may state what the request cost.
                     self._attach_usage(special, response, config_override)
                     raise special
-                result = await self._process_response(response, model_id)
+                result = await self._process_response(
+                    response,
+                    model_id,
+                    payload.get("max_tokens") or payload.get("max_completion_tokens"),
+                )
             except AuthenticationError as error:
                 self._price_error(error, config_override)
                 if pinned_key or not key:

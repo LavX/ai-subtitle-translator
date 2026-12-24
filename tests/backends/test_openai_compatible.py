@@ -654,3 +654,57 @@ async def test_local_presets_query_models_directly_without_models_dev(preset_id,
     choices = await backend.options("model", {"preset": preset_id}, {}, BackendContext())
     assert seen_urls == [expected_url]
     assert [c.value for c in choices] == ["local-model"]
+
+
+@pytest.mark.asyncio
+async def test_cloud_preset_with_max_tokens_zero_resolves_output_ceiling_from_models_dev():
+    catalog = {
+        "openai": {
+            "models": {
+                "gpt-5-mini": {
+                    "cost": {"input": 0.25, "output": 2.0},
+                    "limit": {"output": 16384},
+                }
+            }
+        }
+    }
+    sent_bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://models.dev/api.json":
+            return httpx.Response(200, json=catalog)
+        sent_bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=OK)
+
+    backend = opened(
+        handler,
+        preset="openai",
+        model="gpt-5-mini",
+        max_tokens=0,
+        secrets={"api_key": "k"},
+        price_input_per_million=0.25,
+        price_output_per_million=2.0,
+    )
+    meter = UsageMeter(budget=1.0)
+    cfg = backend.config.for_operation()
+    cfg._usage_meter = meter
+    res = await backend.provider.translate_batch(BATCH, config_override=cfg)
+    assert res.translations == [{"index": "0", "content": "Szia"}]
+    assert "max_completion_tokens" not in sent_bodies[0]
+    assert meter.reserved >= 16384 * 2.0 / 1e6
+
+    # An unlisted model with max_tokens=0 still fails closed under a budget.
+    unlisted = opened(
+        handler,
+        preset="openai",
+        model="gpt-99-unlisted",
+        max_tokens=0,
+        secrets={"api_key": "k"},
+        price_input_per_million=0.25,
+        price_output_per_million=2.0,
+    )
+    unlisted_cfg = unlisted.config.for_operation()
+    unlisted_cfg._usage_meter = UsageMeter(budget=1.0)
+    with pytest.raises(InvalidConfigError) as caught:
+        await unlisted.provider.translate_batch(BATCH, config_override=unlisted_cfg)
+    assert "max_tokens" in caught.value.field_errors
