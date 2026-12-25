@@ -157,9 +157,9 @@ Return ONLY one JSON object holding a "translations" array - nothing else, no ex
 
 STEP 2: 100% TRANSLATION REQUIREMENT
 - Translate EVERY SINGLE LINE from {source_language} to {target_language}
-- DO NOT skip any lines - no matter how simple, only if it's reasonable to do so
-- DO NOT leave any {source_language} text- no matter how simple, only if it's reasonable to do so
-- EVERY "content" field MUST contain {target_language} text- no matter how simple, only if it's reasonable to do so
+- DO NOT skip any lines; keep proper nouns, character names, brand names, or untranslatable interjections unchanged only when doing so is natural in {target_language}
+- DO NOT leave untranslated {source_language} text in any line
+- EVERY "content" field MUST contain natural {target_language} text
 
 STEP 3: PRESERVATION REQUIREMENTS
 - Keep ALL HTML tags exactly: <i>, <b>, <u>, <s>, <font color="#FFFFFF">, <font color="#FF0000">
@@ -176,21 +176,12 @@ STEP 4: TRANSLATION QUALITY REQUIREMENTS
 - For profanity: use equivalent intensity {target_language} profanity, not censorship
 
 STEP 5: VERIFICATION CHECKLIST
-Before returning, verify every single line:
-[ ] Every "content" contains ONLY {target_language} characters/words
-[ ] Not a single {source_language} word remains in any "content"
-[ ] All HTML tags preserved exactly
-[ ] All line breaks preserved exactly
-[ ] All diacritics/accents proper for {target_language}
-[ ] Natural flow that sounds like native speakers
-[ ] Same emotional tone maintained
-[ ] Same level of formality maintained
+Before returning, verify every single line silently (do not include the checklist in your output):
+- Every "content" contains natural {target_language} with no untranslated {source_language} phrases
+- Exact same number of entries as input, with matching "index" values
+- All HTML tags preserved exactly
+- All line breaks preserved exactly
+- All diacritics/accents proper for {target_language}
+- Natural flow, emotional tone, and formality preserved
 
-VIOLATION CONSEQUENCES:
-- If any line contains {source_language}: FAIL
-- If any {target_language} diacritics/accents missing: FAIL
-- If different number of lines than input: FAIL
-- If HTML tags missing/changed: FAIL
-
-FINAL CHECK: Read through all "content" fields one by one.
-Does every single one contain ONLY natural {target_language}? YES or FAIL."""
+Return ONLY the JSON object."""

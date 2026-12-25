@@ -50,6 +50,9 @@ MODEL_CATALOG_RETRY_SECONDS = 60.0
 # Debug logger for detailed request/response logging
 debug_logger = logging.getLogger(f"{__name__}.debug")
 
+# Default OpenRouter model shared with OpenRouterBackendType.
+OPENROUTER_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+
 # OpenRouter routing shortcuts that can be appended to a model slug. ":nitro" sorts the
 # providers by throughput and makes priority-tier endpoints eligible, ":floor" sorts by
 # price and makes flex-tier endpoints eligible. Each is a superset of the matching
@@ -853,12 +856,38 @@ class OpenRouterProvider(ChatCompletionsProvider):
         if reasoning_config and reasoning_config.effort:
             await self._ensure_model_params_cache()
             base_model, _ = split_routing_suffix(model_id)
-            efforts = (self._capability(self._model_reasoning_cache, base_model) or {}).get(
-                "supported_efforts"
-            )
+            capabilities = self._capability(self._model_reasoning_cache, base_model) or {}
+            efforts = capabilities.get("supported_efforts")
             if isinstance(efforts, list):
+                normalized_efforts = [e.lower() for e in efforts if isinstance(e, str)]
                 effort = reasoning_config.effort.lower()
-                if effort not in efforts:
+                if effort not in normalized_efforts:
+                    if getattr(config_override, "_reasoning_is_default", False):
+                        if capabilities.get("mandatory") is True:
+                            fallback = next(
+                                (
+                                    candidate
+                                    for candidate in ("minimal", "medium", "high", "xhigh")
+                                    if candidate in normalized_efforts
+                                ),
+                                None,
+                            )
+                            if fallback is not None:
+                                logger.info(
+                                    "Default reasoning effort %s is not supported by %s; "
+                                    "using %s instead.",
+                                    effort,
+                                    model_id,
+                                    fallback,
+                                )
+                                return final_model_id, {"reasoning": {"effort": fallback}}
+                        logger.info(
+                            "Default reasoning effort %s is not supported by %s; "
+                            "omitting reasoning.",
+                            effort,
+                            model_id,
+                        )
+                        return final_model_id, {}
                     raise TranslationProviderError(
                         f"Reasoning effort {effort} is not supported by {model_id}.",
                         provider=self.provider_name,
@@ -1410,20 +1439,38 @@ class OpenRouterProvider(ChatCompletionsProvider):
                     output_tokens += reasoning.get("max_tokens", 2000)
                 meter = getattr(config_override, "_usage_meter", None)
                 sf_policy = provider_config.smart_fast if provider_config else None
+                explicit_price_cap = sf_policy is not None and bool(
+                    {"maxPromptPrice", "maxCompletionPrice"} & sf_policy.model_fields_set
+                )
+                relax_default_caps = (
+                    getattr(config_override, "_relax_default_smartfast_caps", False)
+                    and bare_model != OPENROUTER_DEFAULT_MODEL
+                    and not bare_model.endswith(":free")
+                    and not explicit_price_cap
+                )
                 if meter is not None and meter.budget is not None and not bare_model.endswith(":free"):
                     catalog = self._capability(self._model_price_cache, bare_model)
                     if catalog is not None:
                         base_policy = sf_policy or SmartFastPolicy()
-                        sf_policy = base_policy.model_copy(
-                            update={
-                                "maxPromptPrice": min(
-                                    base_policy.maxPromptPrice, round(catalog[0] * 1_000_000, 9)
-                                ),
-                                "maxCompletionPrice": min(
-                                    base_policy.maxCompletionPrice, round(catalog[1] * 1_000_000, 9)
-                                ),
-                            }
-                        )
+                        cat_prompt = round(catalog[0] * 1_000_000, 9)
+                        cat_completion = round(catalog[1] * 1_000_000, 9)
+                        if relax_default_caps:
+                            sf_policy = base_policy.model_copy(
+                                update={
+                                    "maxPromptPrice": cat_prompt,
+                                    "maxCompletionPrice": cat_completion,
+                                }
+                            )
+                            relax_default_caps = False
+                        else:
+                            sf_policy = base_policy.model_copy(
+                                update={
+                                    "maxPromptPrice": min(base_policy.maxPromptPrice, cat_prompt),
+                                    "maxCompletionPrice": min(
+                                        base_policy.maxCompletionPrice, cat_completion
+                                    ),
+                                }
+                            )
                 decision = await self._smartfast_router.select(
                     self.client,
                     model=model_to_use,
@@ -1440,6 +1487,7 @@ class OpenRouterProvider(ChatCompletionsProvider):
                         key for key in ("temperature", "reasoning") if key in payload
                     ),
                     headers=headers,
+                    relax_default_price_cap=relax_default_caps,
                 )
                 # Native JSON mode is optional. Decide against the selected route,
                 # including every allowed endpoint during throughput bootstrap.

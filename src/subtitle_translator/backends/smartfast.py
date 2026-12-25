@@ -497,6 +497,7 @@ class SmartFastRouter:
         context_key: str = "",
         required_parameters: Sequence[str] = (),
         headers: Mapping[str, str] | None = None,
+        relax_default_price_cap: bool = False,
     ) -> RoutingDecision:
         """Select before a completion; ``release`` must run in the caller's finally."""
         if any(
@@ -528,6 +529,7 @@ class SmartFastRouter:
         requested_tier = "priority" if service_tier == "fast" else service_tier or "default"
         excluded = dict(catalog.excluded)
         eligible: list[Endpoint] = []
+        price_capped: list[Endpoint] = []
         for endpoint in endpoints:
             reason = None
             explicit_tier = only and any(
@@ -570,10 +572,18 @@ class SmartFastRouter:
                 or endpoint.request_price != 0
             ):
                 reason = "price_cap"
+                if relax_default_price_cap and not free and endpoint.request_price == 0:
+                    price_capped.append(endpoint)
             if reason:
                 excluded[endpoint.tag] = reason
             else:
                 eligible.append(endpoint)
+        relaxed_price_cap = False
+        if not eligible and price_capped:
+            eligible = price_capped
+            relaxed_price_cap = True
+            for endpoint in eligible:
+                excluded.pop(endpoint.tag, None)
         if not eligible:
             raise SmartFastRoutingError(
                 "SmartFast found no healthy endpoint within the configured limits"
@@ -602,6 +612,19 @@ class SmartFastRouter:
             raise SmartFastRoutingError(
                 "SmartFast eligible endpoints are temporarily cooling down",
                 retry_after=min(cooldowns) - now_monotonic,
+            )
+        if relaxed_price_cap:
+            prompt_cap = max(
+                max(
+                    endpoint.prompt_price,
+                    endpoint.cache_read_price or 0.0,
+                    endpoint.cache_write_price or 0.0,
+                )
+                for endpoint in pool
+            )
+            completion_cap = max(
+                max(endpoint.completion_price, endpoint.reasoning_price or 0.0)
+                for endpoint in pool
             )
         estimates = {
             e.tag: self._estimate(
