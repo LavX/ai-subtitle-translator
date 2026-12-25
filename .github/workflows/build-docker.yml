@@ -53,6 +53,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: LavX/bazarr-plugin-sdk
+          ref: cbd544e50a19c1b6cf322bbf30a3beea22308bf7 # v0.1.0
+          path: .ci-sdk
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.15"
@@ -60,9 +66,8 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install -e ".[dev]"
-          # The host carries its own copy of the SDK at run time; the binding's tests need one.
-          pip install "git+https://github.com/LavX/bazarr-plugin-sdk@v0.1.0"
-          pytest tests/ -v --tb=short
+          # The host provides bazarr_plugin_sdk on the worker path at run time.
+          PYTHONPATH="$PWD/.ci-sdk/src${PYTHONPATH:+:$PYTHONPATH}" pytest tests/ -v --tb=short
 
   build:
     needs: test
