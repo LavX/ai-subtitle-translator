@@ -716,3 +716,46 @@ async def test_translate_applies_openrouter_defaults_for_omitted_fields_and_bloc
     assert caught.value.code == "invalid_config"
     assert "model_override" in caught.value.field_errors
     assert len(seen_bodies) == 2
+
+
+@pytest.mark.asyncio
+async def test_test_caps_priced_gemini_probe_and_minimizes_reasoning():
+    seen_bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        content = json.dumps({"translations": [{"index": "0", "content": "Hola"}]})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 12, "total_tokens": 62},
+            },
+        )
+
+    cfg = {
+        "settings": {},
+        "connection": {
+            "id": "gem",
+            "type": "gemini",
+            "enabled": True,
+            "settings": {
+                "model": "gemini-3.1-flash-lite",
+                "reasoning": "high",
+                "price_input_per_million": 0.25,
+                "price_output_per_million": 1.50,
+            },
+        },
+        "limits": {"input_tokens": 4096, "output_tokens": 512},
+    }
+    # Bazarr+ sets probe budget from worst_case(4096, 512, 0.25, 1.50) = ~$0.0018.
+    sink = Holds()
+    res = await contract_with(GeminiBackendType(transport=httpx.MockTransport(handler))).test(
+        cfg, {"api_keys": '["AIza-test"]'}, sink=sink, budget=0.002
+    )
+    assert res["ok"] is True
+    assert seen_bodies[0]["max_tokens"] == 512
+    assert seen_bodies[0]["reasoning_effort"] == "low"
+    reserved = [ev[1] for ev in sink.events if ev[0] == "reserve"]
+    assert len(reserved) == 1 and reserved[0] <= 0.002

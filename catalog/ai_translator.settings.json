@@ -501,6 +501,22 @@
           "show_when": null
         },
         {
+          "key": "max_tokens",
+          "type": "integer",
+          "label": "Output budget per request",
+          "default": 0,
+          "required": false,
+          "secret": false,
+          "destination": false,
+          "help": "0 sends no budget and uses the model's published output ceiling. Set a positive limit to cap worst-case holds or use unlisted priced models.",
+          "help_url": null,
+          "choices": [],
+          "min": 0,
+          "max": 200000,
+          "group": null,
+          "show_when": null
+        },
+        {
           "key": "price_input_per_million",
           "type": "number",
           "label": "Input price (USD per 1M tokens)",

@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     gemini_key_projects: str = ""
     gemini_model: str = GEMINI_DEFAULT_MODEL
     gemini_batch_size: int = 300
+    gemini_max_tokens: int = 0
     gemini_reasoning: str = "disabled"
     gemini_price_input: float = 0.0
     gemini_price_output: float = 0.0

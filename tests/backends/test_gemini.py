@@ -418,3 +418,215 @@ async def test_a_403_limit_waits_as_long_as_the_reply_says(headers, body_delay, 
     with pytest.raises(RateLimitError) as caught:
         await p.translate_batch(BATCH)
     assert caught.value.retry_after == pytest.approx(expected, abs=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_id,expected_ceiling",
+    [
+        ("gemini-2.0-flash-lite", 8192),
+        ("gemini-2.5-flash-lite", 65536),
+        ("gemini-3.1-flash-lite", 65536),
+        ("models/gemini-3.1-flash-lite", 65536),
+        ("gemini-3.1-pro-preview", 65536),
+        ("gemini-3.5-flash-lite", 65536),
+        ("gemini-3.8-flash", 65536),
+        ("gemini-3.9-flash-preview", 65536),
+        ("gemini-4-carbon", 65536),
+        ("gemini-4-argon", 32768),
+    ],
+)
+async def test_priced_current_gemini_models_resolve_output_ceiling_under_budget(
+    model_id, expected_ceiling
+):
+    held = []
+    meter = UsageMeter(budget=1.0)
+    body = {
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps({"translations": [{"index": "0", "content": "Szia"}]})
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+    }
+
+    def handler(request):
+        held.append(meter.reserved)
+        return httpx.Response(200, json=body)
+
+    opened = GeminiBackendType(transport=httpx.MockTransport(handler)).open(
+        Connection(
+            "g",
+            "gemini",
+            settings={
+                "model": model_id,
+                "price_input_per_million": 0.25,
+                "price_output_per_million": 1.50,
+            },
+            secrets={"api_keys": ["k"]},
+        ),
+        CoreSettings(request_timeout=5.0),
+        BackendContext(),
+    )
+    assert opened.provider.model_output_ceiling(model_id) == expected_ceiling
+    result = await BatchProcessor(opened.provider, opened.settings, meter=meter).process_all_batches(
+        BATCH.lines, "en", "hu", batch_size=10, model=opened.model
+    )
+    assert result.success
+    assert held and held[0] >= expected_ceiling * 1.50 / 1e6
+    assert meter.cost == pytest.approx(100 * 0.25 / 1e6 + 20 * 1.50 / 1e6)
+    assert meter.reserved == pytest.approx(0.0)
+
+
+def test_non_text_gemini_variants_do_not_inherit_text_output_ceiling():
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=OK)),
+        base_url="https://g.test/v1beta/openai/",
+    )
+    provider = GeminiProvider(["k"], model="gemini-3.6-flash", client=client)
+    assert provider.model_output_ceiling("gemini-3.1-flash-lite-image") is None
+    assert provider.model_output_ceiling("gemini-3.8-flash-tts") is None
+    assert provider.model_output_ceiling("gemini-9-unknown") is None
+
+
+@pytest.mark.asyncio
+async def test_priced_future_gemini_model_resolves_output_ceiling_from_models_dev_and_caches():
+    from subtitle_translator.core.usage import BudgetExhaustedError
+
+    catalog_fetches = []
+    sent_completions = []
+    catalog = {
+        "google": {
+            "models": {
+                "gemini-5-flash": {
+                    "cost": {"input": 0.5, "output": 2.0},
+                    "limit": {"output": 32768},
+                }
+            }
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://models.dev/api.json":
+            catalog_fetches.append(str(request.url))
+            return httpx.Response(200, json=catalog)
+        sent_completions.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"translations": [{"index": "0", "content": "Szia"}]}
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60},
+            },
+        )
+
+    opened = GeminiBackendType(transport=httpx.MockTransport(handler)).open(
+        Connection(
+            "g",
+            "gemini",
+            settings={
+                "model": "gemini-5-flash",
+                "price_input_per_million": 0.5,
+                "price_output_per_million": 2.0,
+            },
+            secrets={"api_keys": ["k"]},
+        ),
+        CoreSettings(request_timeout=5.0),
+        BackendContext(),
+    )
+    meter = UsageMeter(budget=1.0)
+    cfg = opened.config.for_operation()
+    cfg._usage_meter = meter
+    await opened.provider.translate_batch(BATCH, config_override=cfg)
+    await opened.provider.translate_batch(BATCH, config_override=cfg)
+    # models.dev was fetched once and cached on the provider for subsequent batches.
+    assert len(catalog_fetches) == 1
+    assert len(sent_completions) == 2
+    assert opened.provider.model_output_ceiling("gemini-5-flash") == 32768
+
+    # A tight budget below the resolved 32768-token worst case ($0.0655+) is rejected before send.
+    tight_cfg = opened.config.for_operation()
+    tight_cfg._usage_meter = UsageMeter(budget=0.01)
+    with pytest.raises(BudgetExhaustedError):
+        await opened.provider.translate_batch(BATCH, config_override=tight_cfg)
+    assert len(sent_completions) == 2
+
+
+@pytest.mark.asyncio
+async def test_gemini_max_tokens_bounds_unlisted_priced_model_and_validates():
+    from subtitle_translator.core.usage import BudgetExhaustedError
+
+    backend = GeminiBackendType()
+    assert backend.validate({"max_tokens": 0}, {"api_keys": ["k"]}).patch["max_tokens"] == 0
+    assert backend.validate({"max_tokens": 16000}, {"api_keys": ["k"]}).patch["max_tokens"] == 16000
+    for bad in (-1, 200001, True, "4000"):
+        assert "max_tokens" in backend.validate({"max_tokens": bad}, {"api_keys": ["k"]}).errors
+        with pytest.raises(InvalidConfigError) as err:
+            backend.open(
+                Connection("g", "gemini", settings={"max_tokens": bad}, secrets={"api_keys": ["k"]}),
+                CoreSettings(),
+                BackendContext(),
+            )
+        assert "max_tokens" in err.value.field_errors
+
+    sent_bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://models.dev/api.json":
+            return httpx.Response(200, json={"google": {"models": {}}})
+        sent_bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"translations": [{"index": "0", "content": "Szia"}]}
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50},
+            },
+        )
+
+    opened = GeminiBackendType(transport=httpx.MockTransport(handler)).open(
+        Connection(
+            "g",
+            "gemini",
+            settings={
+                "model": "gemini-9-custom",
+                "max_tokens": 4000,
+                "price_input_per_million": 0.25,
+                "price_output_per_million": 1.50,
+            },
+            secrets={"api_keys": ["k"]},
+        ),
+        CoreSettings(request_timeout=5.0),
+        BackendContext(),
+    )
+    # 4000 * $1.50 / 1M = $0.006, fits comfortably inside a $0.02 budget.
+    meter = UsageMeter(budget=0.02)
+    result = await BatchProcessor(opened.provider, opened.settings, meter=meter).process_all_batches(
+        BATCH.lines, "en", "hu", batch_size=10, model="gemini-9-custom"
+    )
+    assert result.success
+    assert sent_bodies[0]["max_tokens"] == 4000
+    assert meter.reserved == pytest.approx(0.0)
+
+    # A budget smaller than the 4000-token worst case ($0.006) fails closed before sending.
+    tight_cfg = opened.config.for_operation()
+    tight_cfg._usage_meter = UsageMeter(budget=0.001)
+    with pytest.raises(BudgetExhaustedError):
+        await opened.provider.translate_batch(BATCH, config_override=tight_cfg)
+    assert len(sent_bodies) == 1
