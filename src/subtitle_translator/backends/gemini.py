@@ -272,21 +272,8 @@ class GeminiProvider(OpenAICompatProvider):
         effort = reasoning_effort(model, reasoning_setting)
         if effort:
             extra["reasoning_effort"] = effort
-        cap = getattr(config, "_max_output_tokens_cap", None) if config is not None else None
-        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
-            limit = min(self.max_output_tokens, cap) if self.max_output_tokens > 0 else cap
-        else:
-            limit = self.max_output_tokens
-        if limit > 0:
-            override_ceiling = (
-                getattr(config, "_output_ceiling_override", None) if config is not None else None
-            )
-            if (
-                isinstance(override_ceiling, int)
-                and not isinstance(override_ceiling, bool)
-                and override_ceiling > 0
-            ):
-                limit = min(limit, override_ceiling)
+        limit = self._effective_output_limit(self.max_output_tokens, config)
+        if limit is not None:
             extra["max_tokens"] = limit
         return extra
 

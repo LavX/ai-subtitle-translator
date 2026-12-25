@@ -142,6 +142,29 @@ class OpenAICompatProvider(ChatCompletionsProvider):
         """Resolve an output ceiling asynchronously when no request limit or static ceiling applies."""
         return None
 
+    def _effective_output_limit(
+        self, configured_limit: int, config: Optional["TranslationConfig"]
+    ) -> int | None:
+        cap = (
+            _positive_int(getattr(config, "_max_output_tokens_cap", None))
+            if config is not None
+            else None
+        )
+        if cap is not None:
+            limit = min(configured_limit, cap) if configured_limit > 0 else cap
+        else:
+            limit = configured_limit
+        if limit <= 0:
+            return None
+        override_ceiling = (
+            _positive_int(getattr(config, "_output_ceiling_override", None))
+            if config is not None
+            else None
+        )
+        if override_ceiling is not None:
+            limit = min(limit, override_ceiling)
+        return limit
+
     def _output_limit(self, model: str, payload: dict[str, Any]) -> int | None:
         """The request's own output limit, or the model's ceiling when it carries none."""
         for key in ("max_tokens", "max_completion_tokens"):
