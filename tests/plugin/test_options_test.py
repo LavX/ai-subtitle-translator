@@ -943,3 +943,203 @@ async def test_non_default_model_relaxes_default_smartfast_price_cap_and_handles
         )
     assert "not supported" in explicit_bad.value.message
 
+
+@pytest.mark.asyncio
+async def test_openrouter_explicit_low_reasoning_preserves_provenance():
+    from subtitle_translator.backends.openrouter import OpenRouterProvider
+    from subtitle_translator.backends.openrouter_backend import OpenRouterBackendType
+
+    seen_bodies: list[dict] = []
+
+    def make_endpoint(tag: str):
+        return {
+            "provider_name": tag.title(),
+            "tag": tag,
+            "status": 0,
+            "context_length": 200000,
+            "max_completion_tokens": 16384,
+            "pricing": {"prompt": "0.000001", "completion": "0.000002", "request": "0"},
+            "latency_last_30m": {"p50": 300},
+            "throughput_last_30m": {"p50": 90},
+            "supported_parameters": ["temperature", "max_tokens", "reasoning", "response_format"],
+        }
+
+    models = (
+        "reasoning/mandatory-no-low",
+        "reasoning/optional-no-low",
+        "reasoning/optional-with-low",
+        "reasoning/optional-unlisted-efforts",
+        "deepseek/deepseek-v4.1-flash-1214",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/endpoints"):
+            model_id = request.url.path.removeprefix("/api/v1/models/").removesuffix("/endpoints")
+            return httpx.Response(
+                200,
+                json={"data": {"id": model_id, "endpoints": [make_endpoint("prov")]}},
+            )
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        source = json.loads(body["messages"][-1]["content"])
+        content = json.dumps(
+            {"translations": [{"index": line["index"], "content": "Szia."} for line in source]}
+        )
+        return httpx.Response(
+            200,
+            json={
+                "id": f"gen-{len(seen_bodies)}",
+                "model": body["model"],
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0001},
+            },
+        )
+
+    def factory(settings):
+        provider = OpenRouterProvider(settings)
+        provider._model_params_fetched = True
+        for model_id in models:
+            provider._model_params_cache[model_id] = [
+                "temperature",
+                "max_tokens",
+                "reasoning",
+                "response_format",
+            ]
+            provider._model_max_output_cache[model_id] = 16384
+            provider._model_price_cache[model_id] = (1e-6, 2e-6)
+        provider._model_reasoning_cache["reasoning/mandatory-no-low"] = {
+            "mandatory": True,
+            "supported_efforts": ["medium", "high"],
+        }
+        provider._model_reasoning_cache["reasoning/optional-no-low"] = {
+            "mandatory": False,
+            "supported_efforts": ["high", "medium"],
+        }
+        provider._model_reasoning_cache["reasoning/optional-with-low"] = {
+            "mandatory": False,
+            "supported_efforts": ["high", "medium", "low"],
+        }
+        provider._model_reasoning_cache["deepseek/deepseek-v4.1-flash-1214"] = {
+            "mandatory": False,
+            "supported_efforts": ["high", "medium", "low", "none"],
+        }
+        provider._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://openrouter.ai/api/v1"
+        )
+        return provider
+
+    contract = contract_with(OpenRouterBackendType(provider_factory=factory))
+
+    def make_req(conn_id: str, settings_dict: dict, **extra):
+        return {
+            "config": {
+                "settings": {},
+                "connection": {
+                    "id": conn_id,
+                    "type": "openrouter",
+                    "enabled": True,
+                    "settings": settings_dict,
+                },
+            },
+            "secrets": {"api_key": "sk-or-test"},
+            "source": {"code": "en", "name": "English"},
+            "target": {"code": "hu", "name": "Hungarian"},
+            "lines": [{"position": 0, "text": "Hello"}],
+            **extra,
+        }
+
+    # 1. Explicit reasoning="low" on a mandatory model supporting only medium/high is rejected
+    #    cleanly rather than silently promoted to medium.
+    with pytest.raises(ContractError) as mand_err:
+        await contract.translate(
+            make_req("c-mand-explicit-low", {"model": "reasoning/mandatory-no-low", "reasoning": "low"}),
+            Holds(),
+        )
+    assert "not supported" in mand_err.value.message
+    assert seen_bodies == []
+
+    # 2. Explicit reasoning="low" on an optional model supporting only high/medium is rejected
+    #    cleanly rather than silently dropped.
+    with pytest.raises(ContractError) as opt_err:
+        await contract.translate(
+            make_req("c-opt-explicit-low", {"model": "reasoning/optional-no-low", "reasoning": "low"}),
+            Holds(),
+        )
+    assert "not supported" in opt_err.value.message
+    assert seen_bodies == []
+
+    # 3. Explicit reasoning="low" on optional-reasoning models that allow it is preserved.
+    out_opt_low = await contract.translate(
+        make_req("c-opt-with-low", {"model": "reasoning/optional-with-low", "reasoning": "low"}),
+        Holds(),
+    )
+    assert out_opt_low["status"] == "complete"
+    assert seen_bodies[-1]["reasoning"] == {"effort": "low"}
+
+    out_unlisted = await contract.translate(
+        make_req("c-opt-unlisted", {"model": "reasoning/optional-unlisted-efforts", "reasoning": "low"}),
+        Holds(),
+    )
+    assert out_unlisted["status"] == "complete"
+    assert seen_bodies[-1]["reasoning"] == {"effort": "low"}
+
+    # 4. Omitted and unset ("", None) reasoning remain default-derived and fall back cleanly
+    #    on both mandatory and optional models.
+    for unset_settings in (
+        {"model": "reasoning/mandatory-no-low"},
+        {"model": "reasoning/mandatory-no-low", "reasoning": ""},
+        {"model": "reasoning/mandatory-no-low", "reasoning": None},
+    ):
+        out = await contract.translate(make_req("c-mand-default", unset_settings), Holds())
+        assert out["status"] == "complete"
+        assert seen_bodies[-1]["reasoning"] == {"effort": "medium"}
+
+    for unset_settings in (
+        {"model": "reasoning/optional-no-low"},
+        {"model": "reasoning/optional-no-low", "reasoning": ""},
+        {"model": "reasoning/optional-no-low", "reasoning": None},
+    ):
+        out = await contract.translate(make_req("c-opt-default", unset_settings), Holds())
+        assert out["status"] == "complete"
+        assert "reasoning" not in seen_bodies[-1]
+        assert seen_bodies[-1]["response_format"] == {"type": "json_object"}
+
+    # 5. Reusing the exact same connection id after switching from omitted to explicit "low"
+    #    must not reuse a cached default-derived OpenedBackend (and vice versa).
+    bodies_before = len(seen_bodies)
+    with pytest.raises(ContractError) as cached_err:
+        await contract.translate(
+            make_req("c-mand-default", {"model": "reasoning/mandatory-no-low", "reasoning": "low"}),
+            Holds(),
+        )
+    assert "not supported" in cached_err.value.message
+    assert len(seen_bodies) == bodies_before
+
+    out_back_to_default = await contract.translate(
+        make_req("c-mand-explicit-low", {"model": "reasoning/mandatory-no-low"}),
+        Holds(),
+    )
+    assert out_back_to_default["status"] == "complete"
+    assert seen_bodies[-1]["reasoning"] == {"effort": "medium"}
+
+    # 6. Model override preserves reasoning provenance: omitted falls back, explicit "low" rejects.
+    out_override_default = await contract.translate(
+        make_req("c-ov-default", {}, model_override="reasoning/mandatory-no-low"),
+        Holds(),
+    )
+    assert out_override_default["status"] == "complete"
+    assert seen_bodies[-1]["reasoning"] == {"effort": "medium"}
+
+    bodies_before = len(seen_bodies)
+    with pytest.raises(ContractError) as override_explicit_err:
+        await contract.translate(
+            make_req(
+                "c-ov-explicit",
+                {"reasoning": "low"},
+                model_override="reasoning/mandatory-no-low",
+            ),
+            Holds(),
+        )
+    assert "not supported" in override_explicit_err.value.message
+    assert len(seen_bodies) == bodies_before
+

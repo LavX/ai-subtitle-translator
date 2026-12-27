@@ -711,3 +711,41 @@ def test_a_pin_warns_about_every_openrouter_only_option_it_cannot_apply(caplog):
     with caplog.at_level("WARNING"):
         run.plan(config)
     assert "OpenRouter only" in caplog.text
+
+
+def test_runtime_plan_preserves_explicit_low_reasoning_provenance():
+    from dataclasses import replace
+
+    from subtitle_translator.backends.openrouter_backend import OpenRouterBackendType
+    from subtitle_translator.core.backends import BackendContext
+    from subtitle_translator.core.models import ReasoningConfig
+
+    run = _every_connection_kind()
+    backend = OpenRouterBackendType()
+
+    # Request with its own key and explicit effort="low" is never marked default-derived.
+    pinned_conns, pinned = run.plan(
+        TranslationConfig(apiKey="req-key", model="x/y", reasoning=ReasoningConfig(effort="low"))
+    )
+    assert pinned == "request"
+    assert "reasoning" not in pinned_conns[0].defaulted_settings
+    opened_pinned = backend.open(pinned_conns[0], run.core, BackendContext())
+    assert opened_pinned.config.reasoning == ReasoningConfig(effort="low")
+    assert opened_pinned.config._reasoning_is_default is False
+
+    # Overlaying explicit reasoning onto a connection clears "reasoning" from defaulted_settings.
+    run.connections = [
+        replace(
+            c,
+            settings={**c.settings, "reasoning": "low"},
+            defaulted_settings=frozenset({"reasoning"}),
+        )
+        if c.backend_type == "openrouter"
+        else c
+        for c in run.connections
+    ]
+    planned, _ = run.plan(TranslationConfig(reasoning=ReasoningConfig(effort="low")))
+    or_conn = next(c for c in planned if c.backend_type == "openrouter")
+    assert "reasoning" not in or_conn.defaulted_settings
+    opened_overlaid = backend.open(or_conn, run.core, BackendContext())
+    assert opened_overlaid.config._reasoning_is_default is False

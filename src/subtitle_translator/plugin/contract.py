@@ -141,8 +141,7 @@ def decode_secrets(backend, connection: Connection) -> Connection:
 
 def prepare_connection(backend, connection: Connection) -> Connection:
     """Decode plugin secrets and fill omitted manifest defaults for execution."""
-    prepared = decode_secrets(backend, connection)
-    return replace(prepared, settings=backend.apply_defaults(prepared.settings))
+    return backend.apply_connection_defaults(decode_secrets(backend, connection))
 
 
 def secret_fields(contract: "TranslatorContract") -> dict[str, set[str]]:

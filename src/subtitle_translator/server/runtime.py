@@ -153,7 +153,13 @@ class Runtime:
         planned = []
         for c in connections:
             if c.backend_type == "openrouter":
-                planned.append(replace(c, settings={**c.settings, **overlay}))
+                planned.append(
+                    replace(
+                        c,
+                        settings={**c.settings, **overlay},
+                        defaulted_settings=c.defaulted_settings - set(overlay),
+                    )
+                )
                 continue
             taken = {k: v for k, v in overlay.items() if k in _EVERY_BACKEND_TAKES}
             if pin is not None and c.id == pin:
@@ -170,9 +176,25 @@ class Runtime:
                         "are not sent to the %s back end",
                         c.backend_type,
                     )
-                planned.append(replace(c, settings={**c.settings, **taken}) if taken else c)
+                planned.append(
+                    replace(
+                        c,
+                        settings={**c.settings, **taken},
+                        defaulted_settings=c.defaulted_settings - set(taken),
+                    )
+                    if taken
+                    else c
+                )
             else:
-                planned.append(replace(c, settings={**c.settings, **taken}) if taken else c)
+                planned.append(
+                    replace(
+                        c,
+                        settings={**c.settings, **taken},
+                        defaulted_settings=c.defaulted_settings - set(taken),
+                    )
+                    if taken
+                    else c
+                )
         return planned, pin
 
     def planned_model(self, connections: list[Connection], pinned: str | None) -> str:
