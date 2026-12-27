@@ -336,6 +336,7 @@ class OpenRouterBackendType(BackendType):
         raw_reasoning = connection.settings.get("reasoning")
         if (
             config.reasoning is not None
+            and "reasoning" in connection.defaulted_settings
             and raw_reasoning == OPENROUTER_DEFAULT_REASONING
             and not isinstance(raw_reasoning, dict)
         ):

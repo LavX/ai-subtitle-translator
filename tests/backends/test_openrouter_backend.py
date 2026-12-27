@@ -132,6 +132,72 @@ def test_openrouter_defaults_use_deepseek_v41_flash_smartfast_and_low_reasoning(
     assert opened.config.provider is None
 
 
+def test_openrouter_reasoning_provenance_distinguishes_default_from_explicit_low():
+    backend = OpenRouterBackendType()
+
+    # Direct open() with explicit reasoning="low" is never marked default-derived.
+    direct_explicit = backend.open(
+        Connection(
+            "or",
+            "openrouter",
+            settings={"model": "x/y", "reasoning": "low"},
+            secrets={"api_key": "k"},
+        ),
+        CoreSettings(),
+        BackendContext(),
+    )
+    assert direct_explicit.config.reasoning == ReasoningConfig(effort="low")
+    assert direct_explicit.config._reasoning_is_default is False
+
+    # Omitted, empty, or None reasoning materialized via apply_connection_defaults is default-derived.
+    for raw_settings in ({"model": "x/y"}, {"model": "x/y", "reasoning": ""}, {"model": "x/y", "reasoning": None}):
+        defaulted = backend.apply_connection_defaults(
+            Connection("or", "openrouter", settings=raw_settings, secrets={"api_key": "k"})
+        )
+        assert defaulted.settings["reasoning"] == OPENROUTER_DEFAULT_REASONING
+        assert "reasoning" in defaulted.defaulted_settings
+        # Applying defaults again stays idempotent and keeps default provenance.
+        assert "reasoning" in backend.apply_connection_defaults(defaulted).defaulted_settings
+        opened_default = backend.open(defaulted, CoreSettings(), BackendContext())
+        assert opened_default.config.reasoning == ReasoningConfig(effort="low")
+        assert opened_default.config._reasoning_is_default is True
+        copied = opened_default.config.for_operation("job-1").model_copy(update={"model": "other/model"})
+        assert copied._reasoning_is_default is True
+
+    # Explicit reasoning="low" (string or dict) is preserved as explicit through apply_connection_defaults.
+    explicit_conn = backend.apply_connection_defaults(
+        Connection(
+            "or",
+            "openrouter",
+            settings={"model": "x/y", "reasoning": "low"},
+            secrets={"api_key": "k"},
+        )
+    )
+    assert explicit_conn.settings["reasoning"] == "low"
+    assert "reasoning" not in explicit_conn.defaulted_settings
+    opened_explicit = backend.open(explicit_conn, CoreSettings(), BackendContext())
+    assert opened_explicit.config.reasoning == ReasoningConfig(effort="low")
+    assert opened_explicit.config._reasoning_is_default is False
+
+    dict_conn = backend.apply_connection_defaults(
+        Connection(
+            "or",
+            "openrouter",
+            settings={"model": "x/y", "reasoning": {"effort": "low"}},
+            secrets={"api_key": "k"},
+        )
+    )
+    assert "reasoning" not in dict_conn.defaulted_settings
+    assert backend.open(dict_conn, CoreSettings(), BackendContext()).config._reasoning_is_default is False
+
+    # Engine caching keys by fingerprint, so defaulted vs explicit "low" must produce distinct fingerprints.
+    defaulted_conn = backend.apply_connection_defaults(
+        Connection("or", "openrouter", settings={"model": "x/y"}, secrets={"api_key": "k"})
+    )
+    assert defaulted_conn.settings == explicit_conn.settings
+    assert defaulted_conn.fingerprint() != explicit_conn.fingerprint()
+
+
 def test_a_smartfast_policy_is_checked_without_the_key():
     backend = OpenRouterBackendType()
     policy = {"routing": "smartfast", "smart_fast": {"maxPromptPrice": -1}}

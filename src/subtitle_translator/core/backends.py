@@ -14,7 +14,7 @@ import json
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar
@@ -120,6 +120,10 @@ class TestOutcome:
     reason: str | None = None
 
 
+def _is_unset_setting(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 @dataclass(frozen=True)
 class Connection:
     """One entry of the engine's ordered back-end list."""
@@ -129,10 +133,16 @@ class Connection:
     enabled: bool = True
     settings: Mapping[str, Any] = field(default_factory=dict)
     secrets: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    defaulted_settings: frozenset[str] = field(default_factory=frozenset)
 
     def fingerprint(self) -> str:
         payload = json.dumps(
-            [self.backend_type, dict(self.settings), dict(self.secrets)],
+            [
+                self.backend_type,
+                dict(self.settings),
+                dict(self.secrets),
+                sorted(self.defaulted_settings),
+            ],
             sort_keys=True,
             default=str,
         )
@@ -252,6 +262,21 @@ class BackendType(ABC):
     def apply_defaults(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         """Materialize omitted manifest defaults for a plugin connection."""
         return dict(settings)
+
+    def apply_connection_defaults(self, connection: Connection) -> Connection:
+        """Materialize omitted manifest defaults on a connection while preserving provenance."""
+        original = connection.settings
+        merged = self.apply_defaults(original)
+        defaulted = frozenset(
+            key
+            for key, value in merged.items()
+            if not _is_unset_setting(value) and _is_unset_setting(original.get(key))
+        )
+        return replace(
+            connection,
+            settings=merged,
+            defaulted_settings=connection.defaulted_settings | defaulted,
+        )
 
     @abstractmethod
     def open(
