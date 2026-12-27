@@ -856,24 +856,7 @@ async def test_non_default_model_relaxes_default_smartfast_price_cap_and_handles
         return provider
 
     contract = contract_with(OpenRouterBackendType(provider_factory=factory))
-
-    def make_req(conn_id: str, settings_dict: dict, **extra):
-        return {
-            "config": {
-                "settings": {},
-                "connection": {
-                    "id": conn_id,
-                    "type": "openrouter",
-                    "enabled": True,
-                    "settings": settings_dict,
-                },
-            },
-            "secrets": {"api_key": "sk-or-test"},
-            "source": {"code": "en", "name": "English"},
-            "target": {"code": "hu", "name": "Hungarian"},
-            "lines": [{"position": 0, "text": "Hello"}],
-            **extra,
-        }
+    make_req = _openrouter_translate_request
 
     # 1. Non-default expensive model without explicit smart_fast caps succeeds and keeps outlier filtering.
     out = await contract.translate(make_req("c-sonnet", {"model": "anthropic/claude-sonnet-4.5"}), Holds())
@@ -942,6 +925,25 @@ async def test_non_default_model_relaxes_default_smartfast_price_cap_and_handles
             Holds(),
         )
     assert "not supported" in explicit_bad.value.message
+
+
+def _openrouter_translate_request(conn_id: str, settings_dict: dict, **extra) -> dict:
+    return {
+        "config": {
+            "settings": {},
+            "connection": {
+                "id": conn_id,
+                "type": "openrouter",
+                "enabled": True,
+                "settings": settings_dict,
+            },
+        },
+        "secrets": {"api_key": "sk-or-test"},
+        "source": {"code": "en", "name": "English"},
+        "target": {"code": "hu", "name": "Hungarian"},
+        "lines": [{"position": 0, "text": "Hello"}],
+        **extra,
+    }
 
 
 @pytest.mark.asyncio
@@ -1029,24 +1031,7 @@ async def test_openrouter_explicit_low_reasoning_preserves_provenance():
         return provider
 
     contract = contract_with(OpenRouterBackendType(provider_factory=factory))
-
-    def make_req(conn_id: str, settings_dict: dict, **extra):
-        return {
-            "config": {
-                "settings": {},
-                "connection": {
-                    "id": conn_id,
-                    "type": "openrouter",
-                    "enabled": True,
-                    "settings": settings_dict,
-                },
-            },
-            "secrets": {"api_key": "sk-or-test"},
-            "source": {"code": "en", "name": "English"},
-            "target": {"code": "hu", "name": "Hungarian"},
-            "lines": [{"position": 0, "text": "Hello"}],
-            **extra,
-        }
+    make_req = _openrouter_translate_request
 
     # 1. Explicit reasoning="low" on a mandatory model supporting only medium/high is rejected
     #    cleanly rather than silently promoted to medium.
