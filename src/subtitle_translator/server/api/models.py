@@ -122,7 +122,7 @@ class TranslateFileResponse(BaseModel):
     missing_indices: list[int] | None = Field(
         default=None,
         alias="missingIndices",
-        description="Indices of subtitles that were not translated",
+        description="Numbers of the cues in the returned file that were not translated",
     )
 
 

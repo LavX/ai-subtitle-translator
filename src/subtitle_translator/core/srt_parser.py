@@ -182,6 +182,15 @@ class SRTParser:
         subtitles = [entry.to_srt_subtitle() for entry in entries]
         return srt.compose(subtitles)
 
+    def composed_numbers(self, entries: list[SubtitleEntry]) -> dict[int, int]:
+        """The number each entry's cue gets from ``compose``, by the entry's own index.
+
+        Composing sorts the cues, leaves out the empty ones and counts from one.
+        """
+        cues = [(entry.index, entry.to_srt_subtitle()) for entry in entries]
+        kept = {id(cue) for cue in srt.sort_and_reindex([cue for _, cue in cues], in_place=True)}
+        return {index: cue.index for index, cue in cues if id(cue) in kept}
+
     def with_positions(self, entries: list[SubtitleEntry]) -> list[SubtitleEntry]:
         """Entries whose indexes can serve as unique integer positions.
 

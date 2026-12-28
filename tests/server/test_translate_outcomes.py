@@ -146,3 +146,19 @@ async def test_sync_content_and_file_routes_surface_partial_failure_fields(monke
     assert file_data["missingIndices"] == [3, 4]
     assert "TLine 0" in file_data["content"]
     assert "Line 3" in file_data["content"]
+
+
+@pytest.mark.asyncio
+async def test_missing_file_cues_are_numbered_as_in_the_returned_file():
+    from subtitle_translator.core.errors import QuotaExhaustedError
+
+    translator = EngineTranslator(runtime(ScriptedProvider(["ok", QuotaExhaustedError("quota")])))
+    source = "".join(
+        f"{number}\n00:00:0{i},000 --> 00:00:0{i},500\nLine {number}\n\n"
+        for i, number in enumerate((5, 9, 12, 20))
+    )
+    result = await translator.translate_file(source, "en", "hu")
+    assert not result.success
+    assert result.missing_indices == [3, 4]
+    assert "3\n00:00:02,000 --> 00:00:02,500\nLine 12\n" in result.content
+    assert "4\n00:00:03,000 --> 00:00:03,500\nLine 20\n" in result.content
