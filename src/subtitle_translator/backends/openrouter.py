@@ -91,6 +91,15 @@ def _declared_reasoning_tokens(reasoning_params: dict[str, Any]) -> int:
     return _positive_int(reasoning.get("max_tokens")) or 0
 
 
+def _listed_rate(pricing: dict, key: str) -> float:
+    """An optional catalog rate in USD per token, or 0 when it is absent or unusable."""
+    try:
+        rate = float(pricing.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return rate if math.isfinite(rate) and rate > 0 else 0.0
+
+
 def _positive_int(value: Any) -> int | None:
     """The value as a positive whole number of tokens, else None.
 
@@ -465,6 +474,8 @@ class OpenRouterProvider(ChatCompletionsProvider):
         self._model_reasoning_cache: dict[str, dict] = {}
         self._model_max_output_cache: dict[str, int] = {}
         self._model_price_cache: dict[str, tuple[float, float]] = {}
+        # The highest input and output rate a model lists, with cache writes and reasoning.
+        self._model_surcharge_cache: dict[str, tuple[float, float]] = {}
         self._model_params_fetched: bool = False
         # A failed catalog fetch is retried after this deadline instead of never.
         self._model_params_retry_at: float = 0.0
@@ -503,6 +514,7 @@ class OpenRouterProvider(ChatCompletionsProvider):
         self._model_reasoning_cache = earlier._model_reasoning_cache
         self._model_max_output_cache = earlier._model_max_output_cache
         self._model_price_cache = earlier._model_price_cache
+        self._model_surcharge_cache = earlier._model_surcharge_cache
         self._model_params_fetched = earlier._model_params_fetched
         self._model_params_retry_at = earlier._model_params_retry_at
         if self._catalog_transport is None:
@@ -720,6 +732,14 @@ class OpenRouterProvider(ChatCompletionsProvider):
                                 and completion >= 0
                             ):
                                 self._model_price_cache[model_id] = (prompt, completion)
+                                self._model_surcharge_cache[model_id] = (
+                                    max(
+                                        prompt,
+                                        _listed_rate(pricing, "input_cache_write"),
+                                        _listed_rate(pricing, "input_cache_read"),
+                                    ),
+                                    max(completion, _listed_rate(pricing, "internal_reasoning")),
+                                )
                 if cached:
                     self._model_max_output_cache.update(ceilings)
                     logger.info(
@@ -899,7 +919,9 @@ class OpenRouterProvider(ChatCompletionsProvider):
 
         if reasoning_type is None:
             # Model doesn't support reasoning, skip
-            if reasoning_config or use_thinking:
+            if (reasoning_config or use_thinking) and not getattr(
+                config_override, "_reasoning_is_default", False
+            ):
                 logger.warning(
                     f"Model {model_id} does not support reasoning/thinking. "
                     "Reasoning settings will be ignored."
@@ -1448,29 +1470,24 @@ class OpenRouterProvider(ChatCompletionsProvider):
                     and not bare_model.endswith(":free")
                     and not explicit_price_cap
                 )
+                relaxed_limit = None
                 if meter is not None and meter.budget is not None and not bare_model.endswith(":free"):
-                    catalog = self._capability(self._model_price_cache, bare_model)
-                    if catalog is not None:
+                    highest = self._highest_rates(bare_model)
+                    if highest is not None:
+                        # SmartFast compares cache-write and reasoning rates with these limits
+                        # too, so the plain rates would rule out every endpoint of a model that
+                        # charges more for either. The default limits still come first: only when
+                        # nothing fits them may a relaxed policy go up to the model's own rates.
                         base_policy = sf_policy or SmartFastPolicy()
-                        cat_prompt = round(catalog[0] * 1_000_000, 9)
-                        cat_completion = round(catalog[1] * 1_000_000, 9)
-                        if relax_default_caps:
-                            sf_policy = base_policy.model_copy(
-                                update={
-                                    "maxPromptPrice": cat_prompt,
-                                    "maxCompletionPrice": cat_completion,
-                                }
-                            )
-                            relax_default_caps = False
-                        else:
-                            sf_policy = base_policy.model_copy(
-                                update={
-                                    "maxPromptPrice": min(base_policy.maxPromptPrice, cat_prompt),
-                                    "maxCompletionPrice": min(
-                                        base_policy.maxCompletionPrice, cat_completion
-                                    ),
-                                }
-                            )
+                        relaxed_limit = tuple(round(rate * 1_000_000, 9) for rate in highest)
+                        sf_policy = base_policy.model_copy(
+                            update={
+                                "maxPromptPrice": min(base_policy.maxPromptPrice, relaxed_limit[0]),
+                                "maxCompletionPrice": min(
+                                    base_policy.maxCompletionPrice, relaxed_limit[1]
+                                ),
+                            }
+                        )
                 decision = await self._smartfast_router.select(
                     self.client,
                     model=model_to_use,
@@ -1488,6 +1505,7 @@ class OpenRouterProvider(ChatCompletionsProvider):
                     ),
                     headers=headers,
                     relax_default_price_cap=relax_default_caps,
+                    relaxed_price_limit=relaxed_limit,
                 )
                 # Native JSON mode is optional. Decide against the selected route,
                 # including every allowed endpoint during throughput bootstrap.
@@ -1534,7 +1552,9 @@ class OpenRouterProvider(ChatCompletionsProvider):
                 if provider_config and provider_config.data_collection:
                     payload["provider"]["data_collection"] = provider_config.data_collection
                 payload["session_id"] = decision.session_id
-            self._cap_prices_to_the_reservation(payload, bare_model, config_override)
+            if decision is None:
+                # SmartFast already sends the limits its endpoints were checked against.
+                self._cap_prices_to_the_reservation(payload, bare_model, config_override)
             worst_case = self._worst_case_charge(payload, bare_model)
             meter = getattr(config_override, "_usage_meter", None)
             if (
@@ -1645,13 +1665,21 @@ class OpenRouterProvider(ChatCompletionsProvider):
     def _output_ceiling(self, model_used: str) -> int | None:
         return _positive_int(self._capability(self._model_max_output_cache, model_used))
 
+    def _highest_rates(self, bare_model: str) -> tuple[float, float] | None:
+        """The most the catalog charges per input and per output token, in USD."""
+        catalog = self._capability(self._model_price_cache, bare_model)
+        if catalog is None:
+            return None
+        listed = self._capability(self._model_surcharge_cache, bare_model) or catalog
+        return max(catalog[0], listed[0]), max(catalog[1], listed[1])
+
     def _cap_prices_to_the_reservation(
         self, payload: dict, bare_model: str, config_override: Optional["TranslationConfig"]
     ) -> None:
         """With a budget, send the prices the reservation assumes as OpenRouter's provider
         max_price (USD per million tokens), so that no endpoint or tier above them can serve the
         request and spend what the budget never held. A cap the request already carries stays
-        where it is lower."""
+        where it is lower. SmartFast requests do not come here: they carry their own limits."""
         meter = getattr(config_override, "_usage_meter", None)
         if meter is None or meter.budget is None or bare_model.endswith(":free"):
             return
