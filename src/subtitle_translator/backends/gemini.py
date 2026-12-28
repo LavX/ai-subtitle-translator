@@ -90,7 +90,7 @@ GEMINI_OUTPUT_LIMITS = {
     "gemini-3.6-flash": 65536,
     "gemini-3.7-flash": 65536,
     "gemini-3.8-flash": 65536,
-    "gemini-4-argon": 32768,
+    "gemini-4-argon": 65536,
     "gemini-4-carbon": 65536,
     "gemini-4-hydrogen": 65536,
     "gemini-4-neon": 65536,
