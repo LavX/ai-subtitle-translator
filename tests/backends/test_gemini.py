@@ -433,7 +433,7 @@ async def test_a_403_limit_waits_as_long_as_the_reply_says(headers, body_delay, 
         ("gemini-3.8-flash", 65536),
         ("gemini-3.9-flash-preview", 65536),
         ("gemini-4-carbon", 65536),
-        ("gemini-4-argon", 32768),
+        ("gemini-4-argon", 65536),
     ],
 )
 async def test_priced_current_gemini_models_resolve_output_ceiling_under_budget(

@@ -456,7 +456,13 @@ class EngineTranslator:
                     tokens_used=result.tokens,
                     subtitle_count=len(entries),
                 )
-            missing = [line.position for line in result.lines if line.position not in result.done]
+            # The returned file is numbered from one, whatever numbers the source used.
+            numbers = parser.composed_numbers(translated)
+            missing = [
+                numbers[line.position]
+                for line in result.lines
+                if line.position not in result.done and line.position in numbers
+            ]
             error_msg = (
                 f"Partial failure: {result.error}"
                 if result.error

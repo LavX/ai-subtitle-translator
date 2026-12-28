@@ -1,6 +1,6 @@
 # SmartFast routing
 
-SmartFast chooses an OpenRouter endpoint for the model you selected using price limits, estimated request time and affinity for each translation job. It is opt-in. It does not change the GUI's Lowest price default or the API's existing routing behavior when SmartFast is absent.
+SmartFast chooses an OpenRouter endpoint for the model you selected using price limits, estimated request time and affinity for each translation job. In this service and its GUI it is opt-in: it does not change the GUI's Lowest price default or the API's existing routing behavior when SmartFast is absent. In the Bazarr+ plugin it is the default for OpenRouter connections that do not set their own routing.
 
 ## Enable it
 
@@ -23,6 +23,8 @@ The API tuning object is `config.provider.smartFast`. Omitted fields use these d
 | `sparsePremiumMultiplier` | 3 | 1 to 100 | With fewer than five eligible endpoints, permit cold cost up to this multiple of the cheapest eligible endpoint. |
 | `maxPromptPrice` | 1 | 0 to 1000 | Maximum quoted input rate, in USD per million tokens. |
 | `maxCompletionPrice` | 3 | 0 to 1000 | Maximum quoted output rate, in USD per million tokens. |
+
+When you leave both price limits unset in the Bazarr+ plugin, SmartFast may go above $1/$3 for a model you chose yourself, but only if no endpoint fits those limits. With a spend cap it never goes above the highest rates the catalog lists for that model, including cache writes and separately priced reasoning, and the budget holds the same rates.
 
 Values must be finite numbers. Zero is valid except for the sparse multiplier, whose minimum is one. Unknown policy fields are rejected.
 
