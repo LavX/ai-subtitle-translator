@@ -166,22 +166,88 @@ Hello
         assert error is None
 
     def test_split_long_subtitles(self):
-        """Test splitting long subtitles."""
+        """Test splitting long subtitles preserves every word without truncation."""
         parser = SRTParser()
+        original = (
+            "This is a very long subtitle line that should be split into multiple lines "
+            "for better readability"
+        )
         entries = [
             SubtitleEntry(
                 index=1,
                 start=timedelta(seconds=1),
                 end=timedelta(seconds=4),
-                content="This is a very long subtitle line that should be split into multiple lines for better readability",
+                content=original,
             ),
         ]
 
         result = parser.split_long_subtitles(entries, max_chars_per_line=40)
 
         assert len(result) == 1
-        # Content should have line breaks
-        assert "\n" in result[0].content
+        lines = result[0].content.split("\n")
+        assert len(lines) == 3
+        assert all(len(line) <= 40 for line in lines)
+        assert " ".join(lines) == original
+        assert "better readability" in result[0].content
+
+    def test_split_long_subtitles_preserves_html_tags(self):
+        """HTML tags with attributes and closing tags are never split or dropped."""
+        parser = SRTParser()
+        original = (
+            '<i>This is a long subtitle with <font color="#FF0000">highlighted words</font> '
+            "that wraps across more than two lines without corrupting markup</i>"
+        )
+        entries = [
+            SubtitleEntry(
+                index=1,
+                start=timedelta(seconds=1),
+                end=timedelta(seconds=4),
+                content=original,
+            ),
+        ]
+
+        result = parser.split_long_subtitles(entries, max_chars_per_line=40)
+
+        content = result[0].content
+        lines = content.split("\n")
+        assert len(lines) >= 3
+        # Full text and every HTML tag survive intact.
+        assert " ".join(lines) == original
+        assert '<font color="#FF0000">' in content
+        assert "</font>" in content
+        assert content.startswith("<i>")
+        assert content.endswith("</i>")
+        # No line contains an unclosed `<` from splitting inside a tag.
+        for line in lines:
+            assert line.count("<") == line.count(">")
+
+    def test_split_long_subtitles_preserves_rtl_markers(self):
+        """Each wrapped line of an RTL subtitle keeps balanced U+202B/U+202C markers and all words."""
+        parser = SRTParser()
+        raw_hebrew = (
+            "זוהי שורת כתובית ארוכה מאוד בעברית שצריכה להתפצל למספר שורות "
+            "בלי לאבד אף מילה או סימן כיוון"
+        )
+        marked = parser._add_rtl_markers(raw_hebrew)
+        entries = [
+            SubtitleEntry(
+                index=1,
+                start=timedelta(seconds=1),
+                end=timedelta(seconds=4),
+                content=marked,
+            ),
+        ]
+
+        result = parser.split_long_subtitles(entries, max_chars_per_line=35)
+
+        lines = result[0].content.split("\n")
+        assert len(lines) >= 3
+        for line in lines:
+            assert line.startswith("\u202b")
+            assert line.endswith("\u202c")
+            assert line.count("\u202b") == line.count("\u202c") == 1
+        unwrapped = " ".join(line[1:-1] for line in lines)
+        assert unwrapped == raw_hebrew
 
 
 class TestBatchProcessor:

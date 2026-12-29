@@ -19,6 +19,7 @@ def test_block_covers_every_served_type_and_marks_secrets():
     gemini = {f["key"]: f for f in block["backend_types"]["gemini"]["connection"]}
     assert gemini["api_keys"]["secret"] is True and gemini["api_keys"]["type"] == "key_list"
     assert gemini["batch_size"]["default"] == 300
+    assert gemini["max_tokens"]["default"] == 0 and gemini["max_tokens"]["min"] == 0 and gemini["max_tokens"]["max"] == 200000
     assert {f["key"] for f in block["engine"]} == {"request_timeout", "max_retries"}
     assert block["endpoints"] == [
         "api.anthropic.com",
@@ -88,3 +89,6 @@ def test_the_smartfast_policy_is_declared_as_text_and_read_as_text():
     block = settings_block(TranslatorContract(PluginScope.builtin()))
     fields = {f["key"]: f for f in block["backend_types"]["openrouter"]["connection"]}
     assert fields["smart_fast"]["type"] == "text" and "maxPromptPrice" in fields["smart_fast"]["help"]
+    assert fields["model"]["default"] == "deepseek/deepseek-v4.1-flash-1214"
+    assert fields["reasoning"]["default"] == "low"
+    assert fields["routing"]["default"] == "smartfast"

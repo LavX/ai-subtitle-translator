@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lavx-ai-subtitle-translator"
-version = "2.5.0"
+version = "2.6.0"
 description = "LLM subtitle translation: an importable core with pluggable back ends, and an optional standalone service, by LavX"
 readme = "README.md"
 license = {text = "MIT"}
@@ -92,7 +92,6 @@ line-length = 100
 target-version = "py313"
 exclude = [
     "tests/battle_royale_50_lines.py",
-    "tests/elimination_battle_royale.py",
     "src/subtitle_translator/_vendor/srt.py",
 ]
 

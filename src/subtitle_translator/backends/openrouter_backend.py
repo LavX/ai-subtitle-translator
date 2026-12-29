@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from subtitle_translator.backends.openrouter import (
+    OPENROUTER_DEFAULT_MODEL,
     ROUTING_SUFFIXES,
     OpenRouterProvider,
     split_routing_suffix,
@@ -36,7 +37,8 @@ from subtitle_translator.core.settings import CoreSettings
 
 logger = logging.getLogger(__name__)
 
-OPENROUTER_DEFAULT_MODEL = "google/gemini-2.5-flash-lite"
+OPENROUTER_DEFAULT_REASONING = "low"
+OPENROUTER_DEFAULT_ROUTING = "smartfast"
 # Carried over from Bazarr+ (bazarr/app/config.py RETIRED_OPENROUTER_MODELS), plus the retired
 # preview that the translator's own .env.example still names.
 RETIRED_OPENROUTER_MODELS = {
@@ -65,6 +67,19 @@ def resolve_model(model: str) -> str:
     slug, suffix = split_routing_suffix((model or "").strip())
     slug = RETIRED_OPENROUTER_MODELS.get(slug, slug)
     return f"{slug}:{suffix}" if suffix else slug
+
+
+def _effective_model(settings: Mapping[str, Any]) -> str:
+    raw = str(settings.get("model") or "").strip()
+    return resolve_model(raw or OPENROUTER_DEFAULT_MODEL)
+
+
+def _default_routing(settings: Mapping[str, Any], model: str) -> str:
+    """Default routing when omitted. SmartFast unless the caller gave an explicit
+    provider order or model routing suffix (:nitro / :floor) without naming a sort."""
+    if settings.get("provider_order") or split_routing_suffix(model)[1] in ROUTING_SUFFIXES:
+        return "throughput"
+    return OPENROUTER_DEFAULT_ROUTING
 
 
 def _reasoning(value: Any) -> ReasoningConfig | None:
@@ -195,14 +210,14 @@ class OpenRouterBackendType(BackendType):
                 "reasoning",
                 FieldType.CHOICE,
                 "Reasoning",
-                default="disabled",
+                default=OPENROUTER_DEFAULT_REASONING,
                 choices=choice(REASONING_CHOICES),
             ),
             SettingField(
                 "routing",
                 FieldType.CHOICE,
                 "Provider routing",
-                default="throughput",
+                default=OPENROUTER_DEFAULT_ROUTING,
                 choices=choice(PROVIDER_SORT_VALUES),
             ),
             SettingField(
@@ -258,12 +273,21 @@ class OpenRouterBackendType(BackendType):
             ),
         ]
 
+    def apply_defaults(self, settings: Mapping[str, Any]) -> dict[str, Any]:
+        merged = dict(settings)
+        merged["model"] = _effective_model(merged)
+        if not merged.get("routing"):
+            merged["routing"] = _default_routing(merged, merged["model"])
+        if merged.get("reasoning") in (None, ""):
+            merged["reasoning"] = OPENROUTER_DEFAULT_REASONING
+        return merged
+
     def validate(self, settings, secrets) -> Validation:
         errors = self.required_errors(settings, secrets)
         patch = dict(settings)
-        patch["model"] = resolve_model(str(settings.get("model") or OPENROUTER_DEFAULT_MODEL))
+        patch["model"] = _effective_model(settings)
         patch["deny_data_collection"] = bool(settings.get("deny_data_collection", False))
-        routing = settings.get("routing") or "throughput"
+        routing = settings.get("routing") or _default_routing(settings, patch["model"])
         if routing not in PROVIDER_SORT_VALUES:
             errors["routing"] = f"Choose one of {', '.join(PROVIDER_SORT_VALUES)}"
         elif routing == "smartfast" and settings.get("provider_order"):
@@ -277,7 +301,10 @@ class OpenRouterBackendType(BackendType):
         budget = settings.get("max_tokens", 8000)
         if isinstance(budget, bool) or not isinstance(budget, int) or not 0 <= budget <= 200000:
             errors["max_tokens"] = "Output budget is a whole number from 0 to 200000"
-        reasoning = settings.get("reasoning", "disabled")
+        reasoning = settings.get("reasoning")
+        if reasoning in (None, ""):
+            reasoning = OPENROUTER_DEFAULT_REASONING
+            patch["reasoning"] = reasoning
         if not isinstance(reasoning, dict) and reasoning not in REASONING_CHOICES:
             errors["reasoning"] = f"Choose one of {', '.join(REASONING_CHOICES)}"
         if settings.get("service_tier") not in (None, "", *SERVICE_TIERS):
@@ -296,7 +323,7 @@ class OpenRouterBackendType(BackendType):
         self, connection: Connection, base: CoreSettings, context: BackendContext
     ) -> OpenedBackend:
         settings = dict(connection.settings)
-        settings.setdefault("model", OPENROUTER_DEFAULT_MODEL)
+        settings["model"] = _effective_model(settings)
         try:
             config = translation_config(settings, connection.secrets)
         except ValueError as error:
@@ -306,6 +333,26 @@ class OpenRouterBackendType(BackendType):
                 provider=self.type_id,
                 field_errors={"smart_fast": str(error).splitlines()[0]},
             ) from None
+        raw_reasoning = connection.settings.get("reasoning")
+        if (
+            config.reasoning is not None
+            and "reasoning" in connection.defaulted_settings
+            and raw_reasoning == OPENROUTER_DEFAULT_REASONING
+            and not isinstance(raw_reasoning, dict)
+        ):
+            config._reasoning_is_default = True
+        if (
+            config.provider is not None
+            and config.provider.sort == "smartfast"
+            and (
+                config.provider.smart_fast is None
+                or not (
+                    {"maxPromptPrice", "maxCompletionPrice"}
+                    & config.provider.smart_fast.model_fields_set
+                )
+            )
+        ):
+            config._relax_default_smartfast_caps = True
         budget = settings.get("max_tokens")
         core = base.model_copy(
             update={
@@ -332,7 +379,11 @@ class OpenRouterBackendType(BackendType):
     ) -> ModelOverride:
         raw = clean_model_override(model_override, provider=self.type_id)
         normalized = resolve_model(raw)
-        routing = connection.settings.get("routing") or "throughput"
+        routing = (
+            opened.config.provider.sort
+            if opened.config.provider is not None and opened.config.provider.sort
+            else connection.settings.get("routing") or ""
+        )
         if routing == "smartfast" and split_routing_suffix(normalized)[1] in ROUTING_SUFFIXES:
             raise InvalidConfigError(
                 "The overridden model already carries a routing shortcut",

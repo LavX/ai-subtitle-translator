@@ -26,6 +26,7 @@ class ContentTranslationResult:
     tokens_used: int | None = None
     success: bool = True
     error: str | None = None
+    missing_indices: list[int] | None = None
 
 
 @dataclass
@@ -38,6 +39,7 @@ class FileTranslationResult:
     subtitle_count: int = 0
     success: bool = True
     error: str | None = None
+    missing_indices: list[int] | None = None
 
 
 class SubtitleTranslator:
@@ -125,8 +127,11 @@ class SubtitleTranslator:
 
                 # Return partial results if any
                 if result.all_translations:
-                    translated_lines = self._map_translations_to_lines(
-                        request.lines, result.all_translations, request.targetLanguage
+                    translated_lines, missing = _map_translations_with_missing(
+                        request.lines,
+                        result.all_translations,
+                        request.targetLanguage,
+                        self.settings,
                     )
                     return ContentTranslationResult(
                         lines=translated_lines,
@@ -134,6 +139,7 @@ class SubtitleTranslator:
                         tokens_used=result.total_tokens,
                         success=False,
                         error=f"Partial failure: {error_msg}",
+                        missing_indices=missing or None,
                     )
                 else:
                     # Nothing came back, but every attempt was billed.
@@ -146,9 +152,18 @@ class SubtitleTranslator:
                     )
 
             # Map translations back to SubtitleLine format
-            translated_lines = self._map_translations_to_lines(
-                request.lines, result.all_translations, request.targetLanguage
+            translated_lines, missing = _map_translations_with_missing(
+                request.lines, result.all_translations, request.targetLanguage, self.settings
             )
+            if missing:
+                return ContentTranslationResult(
+                    lines=translated_lines,
+                    model_used=result.model_used,
+                    tokens_used=result.total_tokens,
+                    success=False,
+                    error=f"Partial failure: {len(missing)} line(s) were not translated",
+                    missing_indices=missing,
+                )
 
             return ContentTranslationResult(
                 lines=translated_lines,
@@ -236,6 +251,12 @@ class SubtitleTranslator:
                         entries, result.all_translations, is_rtl=is_rtl
                     )
                     translated_content = self._srt_parser.compose(translated_entries)
+                    translated_keys = {str(t["index"]) for t in result.all_translations}
+                    missing = [
+                        entry.index
+                        for entry in entries
+                        if entry.content.strip() and str(entry.index) not in translated_keys
+                    ]
 
                     return FileTranslationResult(
                         content=translated_content,
@@ -244,6 +265,7 @@ class SubtitleTranslator:
                         subtitle_count=len(entries),
                         success=False,
                         error=f"Partial failure: {error_msg}",
+                        missing_indices=missing or None,
                     )
                 else:
                     return FileTranslationResult(
@@ -317,31 +339,23 @@ def _subtitle_line_limit() -> int | None:
     return None
 
 
-def map_translations_to_lines(
+def _map_translations_with_missing(
     original_lines: list[SubtitleLine],
     translations: list[dict[str, str]],
     target_language: str,
     settings: "CoreSettings",
-) -> list[SubtitleLine]:
-    """
-    Map translated content back to SubtitleLine format.
-
-    Args:
-        original_lines: Original subtitle lines
-        translations: Translated content
-        target_language: Target language for RTL handling
-        settings: CoreSettings instance
-
-    Returns:
-        List of SubtitleLine with translated content
-    """
+) -> tuple[list[SubtitleLine], list[int]]:
+    """Map translated content back to SubtitleLine format and report missing positions."""
     translation_map = {t["index"]: t["content"] for t in translations}
     is_rtl = settings.is_rtl_language(target_language)
     limit = _subtitle_line_limit()
 
     result = []
+    missing: list[int] = []
     for line in original_lines:
-        translated_text = translation_map.get(str(line.position), line.line)
+        raw_translated = translation_map.get(str(line.position))
+        was_missing = raw_translated is None and bool(line.line.strip())
+        translated_text = raw_translated if raw_translated is not None else line.line
 
         if is_rtl:
             translated_text = add_rtl_markers(translated_text)
@@ -360,8 +374,35 @@ def map_translations_to_lines(
                 limit,
             )
             translated_text = line.line
+            was_missing = True
 
+        if was_missing:
+            missing.append(line.position)
         result.append(SubtitleLine(position=line.position, line=translated_text))
 
+    return result, missing
+
+
+def map_translations_to_lines(
+    original_lines: list[SubtitleLine],
+    translations: list[dict[str, str]],
+    target_language: str,
+    settings: "CoreSettings",
+) -> list[SubtitleLine]:
+    """
+    Map translated content back to SubtitleLine format.
+
+    Args:
+        original_lines: Original subtitle lines
+        translations: Translated content
+        target_language: Target language for RTL handling
+        settings: CoreSettings instance
+
+    Returns:
+        List of SubtitleLine with translated content
+    """
+    result, _ = _map_translations_with_missing(
+        original_lines, translations, target_language, settings
+    )
     return result
 

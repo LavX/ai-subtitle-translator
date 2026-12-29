@@ -144,6 +144,10 @@ class TranslationConfig(BaseModel):
     _usage_meter: Any = PrivateAttr(default=None)
     _max_output_tokens_cap: int | None = PrivateAttr(default=None)
     _minimize_reasoning: bool = PrivateAttr(default=False)
+    # True when SmartFast routing has no explicit user price caps (from backend defaults).
+    _relax_default_smartfast_caps: bool = PrivateAttr(default=False)
+    # True when reasoning effort came from the OpenRouter default rather than explicit user config.
+    _reasoning_is_default: bool = PrivateAttr(default=False)
     # Per-request pricing (USD per 1M input/output tokens) and output ceiling when
     # model_override resolves a model different from the connection's configured one.
     _price_override: tuple[float, float] | None = PrivateAttr(default=None)

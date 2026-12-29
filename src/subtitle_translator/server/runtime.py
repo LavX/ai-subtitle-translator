@@ -153,7 +153,13 @@ class Runtime:
         planned = []
         for c in connections:
             if c.backend_type == "openrouter":
-                planned.append(replace(c, settings={**c.settings, **overlay}))
+                planned.append(
+                    replace(
+                        c,
+                        settings={**c.settings, **overlay},
+                        defaulted_settings=c.defaulted_settings - set(overlay),
+                    )
+                )
                 continue
             taken = {k: v for k, v in overlay.items() if k in _EVERY_BACKEND_TAKES}
             if pin is not None and c.id == pin:
@@ -170,9 +176,25 @@ class Runtime:
                         "are not sent to the %s back end",
                         c.backend_type,
                     )
-                planned.append(replace(c, settings={**c.settings, **taken}) if taken else c)
+                planned.append(
+                    replace(
+                        c,
+                        settings={**c.settings, **taken},
+                        defaulted_settings=c.defaulted_settings - set(taken),
+                    )
+                    if taken
+                    else c
+                )
             else:
-                planned.append(replace(c, settings={**c.settings, **taken}) if taken else c)
+                planned.append(
+                    replace(
+                        c,
+                        settings={**c.settings, **taken},
+                        defaulted_settings=c.defaulted_settings - set(taken),
+                    )
+                    if taken
+                    else c
+                )
         return planned, pin
 
     def planned_model(self, connections: list[Connection], pinned: str | None) -> str:
@@ -347,12 +369,19 @@ class EngineTranslator:
                 lines=out, model_used=result.model_used, tokens_used=result.tokens
             )
         if result.status == "partial":
+            missing = [line.position for line in result.lines if line.position not in result.done]
+            error_msg = (
+                f"Partial failure: {result.error}"
+                if result.error
+                else "Partial failure: some lines were not translated"
+            )
             return ContentTranslationResult(
                 lines=out,
                 model_used=result.model_used,
                 tokens_used=result.tokens,
                 success=False,
-                error=f"Partial failure: {result.error}",
+                error=error_msg,
+                missing_indices=missing or None,
             )
         return ContentTranslationResult(
             lines=[],
@@ -427,13 +456,26 @@ class EngineTranslator:
                     tokens_used=result.tokens,
                     subtitle_count=len(entries),
                 )
+            # The returned file is numbered from one, whatever numbers the source used.
+            numbers = parser.composed_numbers(translated)
+            missing = [
+                numbers[line.position]
+                for line in result.lines
+                if line.position not in result.done and line.position in numbers
+            ]
+            error_msg = (
+                f"Partial failure: {result.error}"
+                if result.error
+                else "Partial failure: some subtitles were not translated"
+            )
             return FileTranslationResult(
                 content=parser.compose(translated),
                 model_used=result.model_used,
                 tokens_used=result.tokens,
                 subtitle_count=len(entries),
                 success=False,
-                error=f"Partial failure: {result.error}",
+                error=error_msg,
+                missing_indices=missing or None,
             )
         except Exception as error:  # noqa: BLE001 - reported to the caller as 2.1.1 reported it
             logger.exception("File translation failed: %s", error)

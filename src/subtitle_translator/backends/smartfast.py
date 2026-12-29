@@ -212,6 +212,14 @@ class Endpoint:
                 values.update((names[key], value) for key, value in override.prices if key in names)
         return replace(self, **values) if values else self
 
+    @property
+    def highest_input_price(self) -> float:
+        return max(self.prompt_price, self.cache_read_price or 0.0, self.cache_write_price or 0.0)
+
+    @property
+    def highest_output_price(self) -> float:
+        return max(self.completion_price, self.reasoning_price or 0.0)
+
     def cold_cost(self, input_tokens: int, output_tokens: int) -> float:
         return (
             max(self.prompt_price, self.cache_write_price or 0) * input_tokens
@@ -497,8 +505,14 @@ class SmartFastRouter:
         context_key: str = "",
         required_parameters: Sequence[str] = (),
         headers: Mapping[str, str] | None = None,
+        relax_default_price_cap: bool = False,
+        relaxed_price_limit: tuple[float, float] | None = None,
     ) -> RoutingDecision:
-        """Select before a completion; ``release`` must run in the caller's finally."""
+        """Select before a completion; ``release`` must run in the caller's finally.
+
+        ``relax_default_price_cap`` admits dearer endpoints when none fits the policy, up to
+        ``relaxed_price_limit`` (input and output USD per million tokens) when one is given.
+        """
         if any(
             type(value) is not int or not 0 <= value <= 100_000_000
             for value in (input_tokens, output_tokens)
@@ -528,6 +542,7 @@ class SmartFastRouter:
         requested_tier = "priority" if service_tier == "fast" else service_tier or "default"
         excluded = dict(catalog.excluded)
         eligible: list[Endpoint] = []
+        price_capped: list[Endpoint] = []
         for endpoint in endpoints:
             reason = None
             explicit_tier = only and any(
@@ -570,10 +585,29 @@ class SmartFastRouter:
                 or endpoint.request_price != 0
             ):
                 reason = "price_cap"
+                if (
+                    relax_default_price_cap
+                    and not free
+                    and endpoint.request_price == 0
+                    and (
+                        relaxed_price_limit is None
+                        or (
+                            _within(endpoint.highest_input_price, relaxed_price_limit[0])
+                            and _within(endpoint.highest_output_price, relaxed_price_limit[1])
+                        )
+                    )
+                ):
+                    price_capped.append(endpoint)
             if reason:
                 excluded[endpoint.tag] = reason
             else:
                 eligible.append(endpoint)
+        relaxed_price_cap = False
+        if not eligible and price_capped:
+            eligible = price_capped
+            relaxed_price_cap = True
+            for endpoint in eligible:
+                excluded.pop(endpoint.tag, None)
         if not eligible:
             raise SmartFastRoutingError(
                 "SmartFast found no healthy endpoint within the configured limits"
@@ -603,6 +637,9 @@ class SmartFastRouter:
                 "SmartFast eligible endpoints are temporarily cooling down",
                 retry_after=min(cooldowns) - now_monotonic,
             )
+        if relaxed_price_cap:
+            prompt_cap = max(endpoint.highest_input_price for endpoint in pool)
+            completion_cap = max(endpoint.highest_output_price for endpoint in pool)
         estimates = {
             e.tag: self._estimate(
                 e,

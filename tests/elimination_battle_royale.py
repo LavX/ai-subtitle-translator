@@ -4,15 +4,14 @@ ELIMINATION BATTLE ROYALE: Hungarian Translation Championship
 Rounds: 5→10→20→30→40→50 lines - Losers get ELIMINATED!
 Winner: Last model standing
 """
+import concurrent.futures
 import json
+import os
 import subprocess
 import time
-import concurrent.futures
-from datetime import datetime
-import statistics
 
-# API Configuration  
-API_KEY = ""your_api_key_here""
+# API Configuration
+API_KEY = os.environ.get("OPENROUTER_API_KEY", "your_api_key_here")
 
 # Tournament Configuration
 ROUNDS = [5, 10, 20, 30, 40, 50]  # Increasing difficulty
@@ -79,21 +78,21 @@ ALL_CONTESTANTS = [
     ("anthropic/claude-haiku-4.5", "Claude Haiku 4.5", "Premium"),
     ("moonshotai/kimi-k2-0905:exacto", "Kimi K2 Exacto", "Premium"),
     ("anthropic/claude-sonnet-4.5", "Claude Sonnet 4.5", "Premium"),
-    
+
     # Free Champions
     ("allenai/olmo-3-32b-think:free", "Allen AI Olmo (FREE)", "Free"),
     ("tngtech/deepseek-r1t-chimera:free", "TNG DeepSeek R1T (FREE)", "Free"),
-    
+
     # Free Mid-tier
     ("amazon/nova-2-lite-v1:free", "Amazon Nova (FREE)", "Free"),
     ("nex-agi/deepseek-v3.1-nex-n1:free", "NEX DeepSeek V3.1 (FREE)", "Free"),
-    
+
     # Good Models (66% success in previous tests)
     ("google/gemini-2.5-flash-preview-09-2025", "Gemini Flash", "Good"),
     ("google/gemini-2.5-flash-lite-preview-09-2025", "Gemini Flash Lite", "Good"),
     ("openai/gpt-oss-120b:exacto", "GPT OSS 120B", "Good"),
     ("meta-llama/llama-4-maverick", "Llama 4 Maverick", "Good"),
-    
+
     # Challengers (untested free models)
     ("nvidia/nemotron-3-nano-30b-a3b:free", "NVIDIA Nemotron (FREE)", "Challenger"),
     ("cognitivecomputations/dolphin-mistral-24b-venice-edition:free", "Dolphin Mistral (FREE)", "Challenger"),
@@ -106,7 +105,7 @@ def generate_test_lines(count):
 def test_model(model_id, model_name, category, lines, round_name):
     """Test a single model"""
     start_time = time.time()
-    
+
     try:
         # Submit job
         result = subprocess.run([
@@ -123,33 +122,33 @@ def test_model(model_id, model_name, category, lines, round_name):
                 }
             })
         ], capture_output=True, text=True, check=True, timeout=15)
-        
+
         job_data = json.loads(result.stdout)
         job_id = job_data['jobId']
-        
+
         # Monitor job
         while (time.time() - start_time) < MAX_ROUND_TIME:
             try:
                 result = subprocess.run([
                     'curl', '-s', f"http://localhost:8765/api/v1/jobs/{job_id}"
                 ], capture_output=True, text=True, check=True, timeout=10)
-                
+
                 job_data = json.loads(result.stdout)
                 status = job_data.get('status', 'unknown')
-                
+
                 if status == 'completed':
                     total_time = time.time() - start_time
-                    
+
                     if job_data.get('result', {}).get('lines'):
                         result_lines = job_data['result']['lines']
                         hungarian_count = sum(
-                            1 for line in result_lines 
+                            1 for line in result_lines
                             if any(char in line['line'] for char in 'áéíóúöüőűÁÉÍÓÚÖÜŐŰ')
                         )
                         total_lines = len(result_lines)
                         success_rate = (hungarian_count / total_lines) * 100 if total_lines > 0 else 0
                         threshold = int(total_lines * THRESHOLD_PERCENT / 100)
-                        
+
                         return {
                             'name': model_name,
                             'id': model_id,
@@ -161,7 +160,7 @@ def test_model(model_id, model_name, category, lines, round_name):
                             'survived': hungarian_count >= threshold,
                             'tokens': job_data.get('result', {}).get('tokens_used', 0)
                         }
-                        
+
                 elif status == 'failed':
                     return {
                         'name': model_name,
@@ -171,12 +170,12 @@ def test_model(model_id, model_name, category, lines, round_name):
                         'total_time': time.time() - start_time,
                         'error': 'Job failed'
                     }
-                    
+
                 time.sleep(0.5)
-                
+
             except Exception:
                 time.sleep(1)
-                
+
         # Timeout
         return {
             'name': model_name,
@@ -186,7 +185,7 @@ def test_model(model_id, model_name, category, lines, round_name):
             'total_time': MAX_ROUND_TIME,
             'error': 'Timeout'
         }
-        
+
     except Exception as e:
         return {
             'name': model_name,
@@ -199,28 +198,28 @@ def test_model(model_id, model_name, category, lines, round_name):
 def elimination_round(round_num, line_count, survivors):
     """Execute one elimination round"""
     threshold = int(line_count * THRESHOLD_PERCENT / 100)
-    
+
     print(f"\n{'='*90}")
     print(f"⚔️  ROUND {round_num}: {line_count} LINES - {threshold}+ Hungarian to SURVIVE!")
     print(f"   Contestants: {len(survivors)} | Time Limit: {MAX_ROUND_TIME}s")
     print(f"{'='*90}")
-    
+
     lines = generate_test_lines(line_count)
     results = []
-    
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(survivors))) as executor:
         futures = {
             executor.submit(test_model, m[0], m[1], m[2], lines, f"Round {round_num}"): m
             for m in survivors
         }
-        
+
         print(f"🌪️  {len(survivors)} models racing...\n")
-        
+
         for future in concurrent.futures.as_completed(futures, timeout=MAX_ROUND_TIME + 60):
             try:
                 result = future.result(timeout=10)
                 results.append(result)
-                
+
                 if result.get('survived'):
                     emoji = "✅"
                     msg = f"{result['hungarian_count']}/{result['total_lines']} HU ({result['success_rate']:.0f}%) in {result['total_time']:.1f}s"
@@ -230,28 +229,28 @@ def elimination_round(round_num, line_count, survivors):
                 else:
                     emoji = "❌"
                     msg = f"ELIMINATED - {result.get('hungarian_count', 0)}/{result.get('total_lines', line_count)} HU ({result.get('success_rate', 0):.0f}%)"
-                
+
                 print(f"{emoji} {result['name']} ({result['category']}): {msg}")
-                
+
             except Exception as e:
                 print(f"💀 Error: {str(e)[:50]}")
-    
+
     # Determine survivors
     round_survivors = [r for r in results if r.get('survived')]
     eliminated = [r for r in results if not r.get('survived')]
-    
+
     print(f"\n📊 ROUND {round_num} RESULTS:")
     print(f"   Survivors: {len(round_survivors)} | Eliminated: {len(eliminated)}")
-    
+
     if round_survivors:
         # Sort survivors by speed
         round_survivors.sort(key=lambda x: x.get('total_time', 999))
         fastest = round_survivors[0]
         print(f"   🏆 Fastest: {fastest['name']} - {fastest['total_time']:.1f}s")
-    
+
     if eliminated:
         print(f"   💀 Eliminated: {', '.join(e['name'] for e in eliminated)}")
-    
+
     # Return survivor model tuples for next round
     survivor_ids = {r['id'] for r in round_survivors}
     return [(m[0], m[1], m[2]) for m in survivors if m[0] in survivor_ids], results
@@ -265,35 +264,35 @@ def main():
     print(f"Time Limit: {MAX_ROUND_TIME}s per round")
     print(f"Total Contestants: {len(ALL_CONTESTANTS)}")
     print("="*90)
-    
+
     survivors = list(ALL_CONTESTANTS)
     all_results = {}
-    
+
     for round_num, line_count in enumerate(ROUNDS, 1):
         if len(survivors) <= 1:
             break
-            
+
         survivors, results = elimination_round(round_num, line_count, survivors)
         all_results[f"round_{round_num}"] = results
-        
+
         if len(survivors) == 0:
             print("\n💀💀💀 ALL CONTESTANTS ELIMINATED! NO CHAMPION! 💀💀💀")
             break
         elif len(survivors) == 1:
             print(f"\n🎉🏆🎉 CHAMPION DECLARED: {survivors[0][1]} 🎉🏆🎉")
             break
-    
+
     # Final standings
     print("\n" + "="*90)
     print("🏆 FINAL CHAMPIONSHIP STANDINGS 🏆")
     print("="*90)
-    
+
     if survivors:
         # Sort final survivors by their last round performance
         print("\n🥇 CHAMPIONS (Survived all rounds):")
         for i, s in enumerate(survivors, 1):
             print(f"   {i}. {s[1]} ({s[2]})")
-    
+
     # Show elimination order
     print("\n💀 ELIMINATION ORDER:")
     eliminated_order = []
@@ -304,7 +303,7 @@ def main():
                 if not r.get('survived') and r['id'] not in [e['id'] for e in eliminated_order]:
                     eliminated_order.append(r)
                     print(f"   Round {round_num}: {r['name']} ({r['category']})")
-    
+
     print("\n" + "="*90)
     print("🏆 BATTLE ROYALE COMPLETE! 🏆")
     print("="*90)

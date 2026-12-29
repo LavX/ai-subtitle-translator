@@ -289,6 +289,9 @@ async def translate_content(
                 lines=result.lines,
                 model_used=result.model_used,
                 tokens_used=result.tokens_used,
+                partial=True,
+                error=result.error,
+                missing_indices=result.missing_indices,
             )
 
         raise HTTPException(
@@ -378,6 +381,9 @@ async def translate_file(
                 model_used=result.model_used,
                 tokens_used=result.tokens_used,
                 subtitle_count=result.subtitle_count,
+                partial=True,
+                error=result.error,
+                missing_indices=result.missing_indices,
             )
 
         # Check for specific error types

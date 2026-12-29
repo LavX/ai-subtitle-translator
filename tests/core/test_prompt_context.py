@@ -63,6 +63,13 @@ def test_all_four_formatting_tags_are_named():
         assert tag in prompt, tag
 
 
+def test_prompt_has_no_contradictory_qualifiers_or_trailing_yes_fail():
+    prompt = build_system_prompt("Hungarian", "English")
+    assert "only if it's reasonable to do so" not in prompt
+    assert "YES or FAIL" not in prompt
+    assert prompt.strip().endswith("Return ONLY the JSON object.")
+
+
 class Capture(TranslationProvider):
     def __init__(self):
         self.batches: list[TranslationBatch] = []

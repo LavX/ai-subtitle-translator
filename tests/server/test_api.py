@@ -140,6 +140,49 @@ class TestTranslateContentEndpoint:
             assert len(data["lines"]) == 2
             assert data["lines"][0]["line"] == "Hola"
             assert data["modelUsed"] == "google/gemini-2.5-flash-preview-09-2025"
+            assert data["partial"] is False
+            assert data["error"] is None
+            assert data["missingIndices"] is None
+
+    def test_translate_content_partial_failure_exposes_metadata(self, client, mock_settings):
+        """Partial sync content responses expose partial=True, error, and missingIndices."""
+        request_data = {
+            "sourceLanguage": "en",
+            "targetLanguage": "es",
+            "lines": [
+                {"position": 1, "line": "Hello"},
+                {"position": 2, "line": "World"},
+            ],
+        }
+
+        partial_lines = [
+            SubtitleLine(position=1, line="Hola"),
+            SubtitleLine(position=2, line="World"),
+        ]
+
+        with patch("subtitle_translator.server.api.routes.get_translator") as mock_translator:
+            translator = AsyncMock()
+            translator.translate_content = AsyncMock(
+                return_value=ContentTranslationResult(
+                    lines=partial_lines,
+                    model_used="google/gemini-2.5-flash-preview-09-2025",
+                    tokens_used=50,
+                    success=False,
+                    error="Partial failure: batch 2 timed out",
+                    missing_indices=[2],
+                )
+            )
+            mock_translator.return_value = translator
+
+            response = client.post("/api/v1/translate/content", json=request_data)
+
+            assert response.status_code == 200
+            data = response.json()
+            assert data["partial"] is True
+            assert "batch 2 timed out" in data["error"]
+            assert data["missingIndices"] == [2]
+            assert data["lines"][0]["line"] == "Hola"
+            assert data["lines"][1]["line"] == "World"
 
     def test_translate_content_empty_lines(self, client, mock_settings):
         """Test translation with empty lines."""
@@ -256,6 +299,57 @@ Hola mundo
             data = response.json()
             assert "Hola mundo" in data["content"]
             assert data["subtitleCount"] == 2
+            assert data["partial"] is False
+            assert data["error"] is None
+            assert data["missingIndices"] is None
+
+    def test_translate_file_partial_failure_exposes_metadata(self, client, mock_settings):
+        """Partial sync file responses expose partial=True, error, and missingIndices."""
+        srt_content = """1
+00:00:01,000 --> 00:00:04,000
+Hello world
+
+2
+00:00:05,000 --> 00:00:08,000
+How are you?
+"""
+        partial_srt = """1
+00:00:01,000 --> 00:00:04,000
+Hola mundo
+
+2
+00:00:05,000 --> 00:00:08,000
+How are you?
+"""
+        request_data = {
+            "content": srt_content,
+            "sourceLanguage": "en",
+            "targetLanguage": "es",
+        }
+
+        with patch("subtitle_translator.server.api.routes.get_translator") as mock_translator:
+            translator = AsyncMock()
+            translator.translate_file = AsyncMock(
+                return_value=FileTranslationResult(
+                    content=partial_srt,
+                    model_used="google/gemini-2.5-flash-preview-09-2025",
+                    tokens_used=100,
+                    subtitle_count=2,
+                    success=False,
+                    error="Partial failure: batch 2 failed",
+                    missing_indices=[2],
+                )
+            )
+            mock_translator.return_value = translator
+
+            response = client.post("/api/v1/translate/file", json=request_data)
+
+            assert response.status_code == 200
+            data = response.json()
+            assert data["partial"] is True
+            assert "batch 2 failed" in data["error"]
+            assert data["missingIndices"] == [2]
+            assert "Hola mundo" in data["content"]
 
     def test_translate_file_empty_content(self, client, mock_settings):
         """Test translation with empty content."""
